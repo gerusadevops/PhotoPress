@@ -1,0 +1,122 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
+
+use eframe::egui::TextureHandle;
+use image::DynamicImage;
+
+use crate::app::batch::BatchEvent;
+use crate::domain::options::ExifMode;
+
+pub const THUMB_EDGE: u32 = 64;
+
+pub struct Preview {
+    pub path: PathBuf,
+    pub base: DynamicImage,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub base_exif_mode: ExifMode,
+    pub options: crate::domain::options::Options,
+    pub watermark_path: Option<PathBuf>,
+    pub estimated_bytes: Option<u64>,
+    pub texture: TextureHandle,
+}
+
+pub struct PreviewList {
+    pub scan_key: PreviewScanKey,
+    pub jobs: Vec<PathBuf>,
+    pub index: usize,
+    pub error: Option<String>,
+    pub load_failed: bool,
+    pub failed: Vec<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewScanKey {
+    pub source: PathBuf,
+    pub recursive: bool,
+    pub subfolder: String,
+}
+
+pub struct WatermarkEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub texture: Option<TextureHandle>,
+}
+
+pub struct Running {
+    pub receiver: Receiver<BatchEvent>,
+    pub cancel: Arc<AtomicBool>,
+    pub output_dir: PathBuf,
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+}
+
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl Notice {
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
+    }
+
+    pub fn success(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
+    }
+}
+
+pub enum ThumbState {
+    Pending,
+    Loading,
+    Ready(TextureHandle),
+    Failed,
+}
+
+pub struct Thumbnails {
+    pub generation: u64,
+    pub list_key: Option<PreviewScanKey>,
+    pub states: Vec<ThumbState>,
+    pub last_centered: Option<usize>,
+}
+
+impl Thumbnails {
+    pub fn new() -> Self {
+        Self {
+            generation: 0,
+            list_key: None,
+            states: Vec::new(),
+            last_centered: None,
+        }
+    }
+}
+
+pub fn step_index(index: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (index as isize + delta).rem_euclid(len as isize) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_index;
+
+    #[test]
+    fn step_index_wraps_in_both_directions() {
+        assert_eq!(step_index(0, 3, 1), 1);
+        assert_eq!(step_index(2, 3, 1), 0);
+        assert_eq!(step_index(0, 3, -1), 2);
+        assert_eq!(step_index(1, 3, -1), 0);
+        assert_eq!(step_index(5, 0, 1), 0);
+    }
+}

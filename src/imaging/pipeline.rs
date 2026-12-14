@@ -1,20 +1,11 @@
 use std::fs;
-use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
-use rayon::prelude::*;
+use image::{DynamicImage, RgbaImage};
 
-use super::encode;
-use super::options::{ExifMode, Options};
-use super::scan::Job;
-use super::watermark;
+use crate::domain::options::ValidatedOptions;
+use crate::domain::plan::{Job, RenderPlan};
+use crate::imaging::{decode, encode, transform, watermark};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -22,106 +13,44 @@ pub enum Outcome {
     Skipped,
 }
 
-#[derive(Debug, Default)]
-pub struct Report {
-    pub total: usize,
-    pub processed: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub errors: Vec<(PathBuf, String)>,
-    pub cancelled: bool,
-    pub elapsed: Duration,
-    pub input_bytes: u64,
-    pub output_bytes: u64,
+/// Applies a render plan's resize and watermark stages to a decoded image.
+/// This is the single rendering path shared by batch processing and preview.
+pub fn render_with_plan(
+    base: &DynamicImage,
+    watermark: Option<&RgbaImage>,
+    plan: &RenderPlan,
+) -> Result<RgbaImage> {
+    let resized;
+    let working: &DynamicImage = match plan.resize_to {
+        Some((width, height)) => {
+            resized = transform::resize_exact(base.clone(), width, height);
+            &resized
+        }
+        None => base,
+    };
+
+    match &plan.watermark {
+        Some(spec) => {
+            let watermark =
+                watermark.ok_or_else(|| anyhow::anyhow!("the watermark stage needs an image"))?;
+            Ok(watermark::render(
+                working,
+                watermark,
+                spec.position,
+                spec.size,
+                spec.opacity_pct,
+            ))
+        }
+        None => Ok(working.to_rgba8()),
+    }
 }
 
-pub enum Message {
-    Progress {
-        done: usize,
-        total: usize,
-        current: String,
-    },
-    Finished(Report),
-}
-
-/// Starts the worker thread and streams progress through `sender`.
-pub fn spawn(
-    jobs: Vec<Job>,
-    watermark: Option<Arc<RgbaImage>>,
-    options: Options,
-    cancel: Arc<AtomicBool>,
-    sender: Sender<Message>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let started = Instant::now();
-        let total = jobs.len();
-        let done = AtomicUsize::new(0);
-        let processed = AtomicUsize::new(0);
-        let skipped = AtomicUsize::new(0);
-        let input_bytes = AtomicU64::new(0);
-        let output_bytes = AtomicU64::new(0);
-        let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-
-        jobs.par_iter().for_each(|job| {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            match process_job(job, watermark.as_deref(), &options) {
-                Ok(Outcome::Processed) => {
-                    processed.fetch_add(1, Ordering::Relaxed);
-                    input_bytes.fetch_add(
-                        fs::metadata(&job.input).map(|meta| meta.len()).unwrap_or(0),
-                        Ordering::Relaxed,
-                    );
-                    output_bytes.fetch_add(
-                        fs::metadata(&job.output)
-                            .map(|meta| meta.len())
-                            .unwrap_or(0),
-                        Ordering::Relaxed,
-                    );
-                }
-                Ok(Outcome::Skipped) => {
-                    skipped.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    errors
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .push((job.input.clone(), format!("{error:#}")));
-                }
-            }
-            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = sender.send(Message::Progress {
-                done: finished,
-                total,
-                current: job
-                    .input
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            });
-        });
-
-        let errors = errors
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let report = Report {
-            total,
-            processed: processed.load(Ordering::Relaxed),
-            skipped: skipped.load(Ordering::Relaxed),
-            failed: errors.len(),
-            errors,
-            cancelled: cancel.load(Ordering::Relaxed),
-            elapsed: started.elapsed(),
-            input_bytes: input_bytes.load(Ordering::Relaxed),
-            output_bytes: output_bytes.load(Ordering::Relaxed),
-        };
-        let _ = sender.send(Message::Finished(report));
-    })
-}
-
-fn process_job(job: &Job, watermark: Option<&RgbaImage>, options: &Options) -> Result<Outcome> {
-    if job.output.exists() && !options.overwrite {
+pub fn process_job(
+    job: &Job,
+    watermark: Option<&RgbaImage>,
+    options: &ValidatedOptions,
+) -> Result<Outcome> {
+    if job.output.exists() && !options.output.overwrite {
         return Ok(Outcome::Skipped);
     }
     if !options.has_work() {
@@ -129,33 +58,11 @@ fn process_job(job: &Job, watermark: Option<&RgbaImage>, options: &Options) -> R
     }
 
     let bytes = fs::read(&job.input).with_context(|| format!("reading {}", job.input.display()))?;
-    let base = decode_upright(&bytes, options.exif_mode)?;
+    let base = decode::decode_upright(&bytes, options.output.exif_mode)?;
 
     // Compression stage first, so watermark pixel sizes refer to the final image.
-    let base = if options.compression_enabled && options.resize_enabled {
-        let (width, height) = options.resized_dimensions(base.width(), base.height());
-        if (width, height) != (base.width(), base.height()) {
-            base.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
-        } else {
-            base
-        }
-    } else {
-        base
-    };
-
-    let rendered = if options.watermark_enabled {
-        let watermark =
-            watermark.ok_or_else(|| anyhow::anyhow!("the watermark stage needs an image"))?;
-        watermark::render(
-            &base,
-            watermark,
-            options.position,
-            options.watermark_size(),
-            options.opacity_pct,
-        )
-    } else {
-        base.to_rgba8()
-    };
+    let plan = RenderPlan::for_output(options, base.width(), base.height());
+    let rendered = render_with_plan(&base, watermark, &plan)?;
 
     if let Some(parent) = job.output.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -165,35 +72,18 @@ fn process_job(job: &Job, watermark: Option<&RgbaImage>, options: &Options) -> R
         &rendered,
         &bytes,
         &job.output,
-        options.effective_jpeg_quality(),
-        options.exif_mode,
+        plan.quality,
+        options.output.exif_mode,
     )?;
     Ok(Outcome::Processed)
-}
-
-/// Decodes a JPEG and rotates its pixels according to the EXIF orientation.
-pub fn decode_upright(bytes: &[u8], exif_mode: ExifMode) -> Result<DynamicImage> {
-    let mut decoder = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .context("detecting the image format")?
-        .into_decoder()
-        .context("creating the JPEG decoder")?;
-
-    let orientation = if exif_mode == ExifMode::Ignore {
-        Orientation::NoTransforms
-    } else {
-        decoder.orientation().unwrap_or(Orientation::NoTransforms)
-    };
-
-    let mut image = DynamicImage::from_decoder(decoder).context("decoding the JPEG")?;
-    image.apply_orientation(orientation);
-    Ok(image)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Rgb, RgbImage, Rgba};
+    use crate::domain::options::{ExifMode, Options};
+    use crate::imaging::decode;
+    use image::{Rgb, RgbImage, Rgba, RgbaImage};
     use img_parts::ImageEXIF;
 
     fn jpeg_bytes(width: u32, height: u32, orientation: Option<u16>) -> Vec<u8> {
@@ -243,13 +133,17 @@ mod tests {
         }
     }
 
+    fn validated(options: Options) -> ValidatedOptions {
+        ValidatedOptions::new(options).unwrap()
+    }
+
     #[test]
     fn rotates_pixels_using_exif_orientation() {
         let dir = tempfile::tempdir().unwrap();
         let job = job(dir.path(), "photo.jpg");
         fs::write(&job.input, jpeg_bytes(40, 20, Some(6))).unwrap();
 
-        let options = Options::default();
+        let options = validated(Options::default());
 
         assert_eq!(
             process_job(&job, None, &options).unwrap(),
@@ -266,7 +160,7 @@ mod tests {
         let job = job(dir.path(), "photo.jpg");
         fs::write(&job.input, jpeg_bytes(40, 20, Some(6))).unwrap();
 
-        let options = Options::default();
+        let options = validated(Options::default());
         process_job(&job, None, &options).unwrap();
 
         let bytes = fs::read(&job.output).unwrap();
@@ -284,10 +178,9 @@ mod tests {
         let job = job(dir.path(), "photo.jpg");
         fs::write(&job.input, jpeg_bytes(40, 20, Some(6))).unwrap();
 
-        let options = Options {
-            exif_mode: ExifMode::Ignore,
-            ..Options::default()
-        };
+        let mut options = Options::default();
+        options.output.exif_mode = ExifMode::Ignore;
+        let options = validated(options);
         process_job(&job, None, &options).unwrap();
 
         let output = image::open(&job.output).unwrap();
@@ -302,10 +195,9 @@ mod tests {
         fs::create_dir_all(job.output.parent().unwrap()).unwrap();
         fs::write(&job.output, b"already here").unwrap();
 
-        let options = Options {
-            overwrite: false,
-            ..Options::default()
-        };
+        let mut options = Options::default();
+        options.output.overwrite = false;
+        let options = validated(options);
         assert_eq!(process_job(&job, None, &options).unwrap(), Outcome::Skipped);
         assert_eq!(fs::read(&job.output).unwrap(), b"already here");
     }
@@ -316,13 +208,11 @@ mod tests {
         let job = job(dir.path(), "photo.jpg");
         fs::write(&job.input, jpeg_bytes(400, 200, None)).unwrap();
 
-        let options = Options {
-            compression_enabled: true,
-            resize_enabled: true,
-            max_side_px: 100,
-            watermark_enabled: false,
-            ..Options::default()
-        };
+        let mut options = Options::default();
+        options.compression.resize_enabled = true;
+        options.compression.max_side_px = 100;
+        options.watermark.watermark_enabled = false;
+        let options = validated(options);
         assert_eq!(
             process_job(&job, None, &options).unwrap(),
             Outcome::Processed
@@ -338,12 +228,11 @@ mod tests {
         let job = job(dir.path(), "photo.jpg");
         fs::write(&job.input, jpeg_bytes(100, 100, None)).unwrap();
 
-        let options = Options {
-            compression_enabled: false,
-            watermark_enabled: true,
-            scale_pct: 20,
-            ..Options::default()
-        };
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.watermark.watermark_enabled = true;
+        options.watermark.scale_pct = 20;
+        let options = validated(options);
         assert_eq!(
             process_job(&job, Some(&watermark()), &options).unwrap(),
             Outcome::Processed
@@ -361,40 +250,19 @@ mod tests {
         let job = job(dir.path(), "photo.jpg");
         fs::write(&job.input, jpeg_bytes(40, 20, None)).unwrap();
 
-        let options = Options {
-            compression_enabled: false,
-            watermark_enabled: true,
-            ..Options::default()
-        };
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.watermark.watermark_enabled = true;
+        let options = validated(options);
         assert!(process_job(&job, None, &options).is_err());
     }
 
     #[test]
-    fn report_includes_input_and_output_sizes() {
-        let dir = tempfile::tempdir().unwrap();
-        let job = job(dir.path(), "photo.jpg");
-        fs::write(&job.input, jpeg_bytes(40, 30, None)).unwrap();
-
-        let (sender, receiver) = std::sync::mpsc::channel();
-        spawn(
-            vec![job.clone()],
-            None,
-            Options::default(),
-            Arc::new(AtomicBool::new(false)),
-            sender,
-        );
-        let report = loop {
-            match receiver.recv().unwrap() {
-                Message::Progress { .. } => continue,
-                Message::Finished(report) => break report,
-            }
-        };
-
-        assert_eq!(report.processed, 1);
-        assert_eq!(report.input_bytes, fs::metadata(&job.input).unwrap().len());
-        assert_eq!(
-            report.output_bytes,
-            fs::metadata(&job.output).unwrap().len()
-        );
+    fn decode_upright_respects_ignore_mode() {
+        let bytes = jpeg_bytes(40, 20, Some(6));
+        let ignored = decode::decode_upright(&bytes, ExifMode::Ignore).unwrap();
+        assert_eq!((ignored.width(), ignored.height()), (40, 20));
+        let rotated = decode::decode_upright(&bytes, ExifMode::OrientationOnly).unwrap();
+        assert_eq!((rotated.width(), rotated.height()), (20, 40));
     }
 }

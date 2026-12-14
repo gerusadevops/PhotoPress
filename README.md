@@ -141,18 +141,39 @@ On **macOS**, Finder doesn't show "Open with" for folders, so the entry is insta
 
 ```text
 ├── src/
-│   ├── main.rs              # Entry point, CLI, and OS integration
-│   ├── ui/app.rs            # Graphical interface (egui/eframe)
-│   └── core/
-│       ├── encode.rs        # JPEG encoding and EXIF/ICC metadata
-│       ├── integration.rs   # OS-specific context menu
-│       ├── library.rs       # Watermark library
-│       ├── options.rs       # Processing options and validation
-│       ├── process.rs       # Parallel batch processing
-│       ├── scan.rs          # Photo discovery and output paths
-│       ├── settings.rs      # Preferences persistence
-│       ├── thumbs.rs        # Thumbnails
-│       └── watermark.rs     # Watermark compositing
+│   ├── main.rs              # CLI entry point
+│   ├── lib.rs               # Library entry point (shared by binary and tests)
+│   ├── domain/              # Pure data model, no UI or I/O
+│   │   ├── brand.rs         # Application name and identifiers
+│   │   ├── options/         # Compression, watermark, and output options
+│   │   └── plan.rs          # Jobs, render plan, preview sizing
+│   ├── imaging/             # Reusable image pipeline
+│   │   ├── decode.rs        # JPEG decoding and EXIF orientation
+│   │   ├── transform.rs     # Resizing
+│   │   ├── watermark.rs     # Watermark compositing
+│   │   ├── encode.rs        # JPEG encoding and metadata
+│   │   ├── thumbs.rs        # Thumbnails
+│   │   └── pipeline.rs      # Shared batch + preview rendering
+│   ├── app/                 # Use cases and orchestration
+│   │   ├── controller.rs    # Application boundary for the UI
+│   │   ├── batch.rs         # Parallel batch worker and report
+│   │   ├── preview.rs       # Preview loading/composition
+│   │   ├── estimate.rs      # Size estimation
+│   │   └── scan.rs          # Photo discovery and output paths
+│   ├── infra/               # Side effects and platform integration
+│   │   ├── platform/        # macOS, Windows, Linux context menu
+│   │   ├── library.rs       # Watermark library
+│   │   ├── settings.rs      # Versioned preferences persistence
+│   │   └── fs.rs            # Filesystem helpers
+│   └── ui/                  # egui presentation layer
+│       ├── app.rs           # App composition root
+│       ├── views/           # Feature panels (source, compression, …)
+│       ├── state.rs         # UI state types
+│       ├── workers.rs       # Generic background worker
+│       ├── theme.rs         # Colors, fonts, styling
+│       ├── widgets.rs       # Reusable UI helpers
+│       ├── format.rs        # Human-readable formatting
+│       └── icon.rs          # App/window icons
 ├── assets/                  # Icon and fonts (JetBrains Mono, Lucide icons)
 └── .github/workflows/       # Cross-platform build and tests
 ```

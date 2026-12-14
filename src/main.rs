@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-mod core;
-mod ui;
+use photopress::app::controller::AppController;
+use photopress::ui::{app::PhotoPressApp, icon};
 
 #[derive(Debug, PartialEq)]
 enum CliAction {
@@ -28,7 +28,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
         CliAction::InstallMenu => {
-            match core::integration::install() {
+            match AppController::install_context_menu() {
                 Ok(()) => println!("PhotoPress was added to the folder context menu."),
                 Err(error) => {
                     eprintln!("Could not install the folder context menu entry: {error:#}");
@@ -38,7 +38,7 @@ fn main() -> eframe::Result {
             Ok(())
         }
         CliAction::UninstallMenu => {
-            match core::integration::uninstall() {
+            match AppController::uninstall_context_menu() {
                 Ok(()) => println!("PhotoPress was removed from the folder context menu."),
                 Err(error) => {
                     eprintln!("Could not remove the folder context menu entry: {error:#}");
@@ -52,7 +52,7 @@ fn main() -> eframe::Result {
 }
 
 fn run_app(initial_folder: Option<PathBuf>) -> eframe::Result {
-    ui::app::install_platform_icon();
+    icon::install_platform_icon();
 
     // Default worker count to the number of logical processors.
     let threads = std::thread::available_parallelism().map_or(4, |parallelism| parallelism.get());
@@ -60,14 +60,14 @@ fn run_app(initial_folder: Option<PathBuf>) -> eframe::Result {
         .num_threads(threads)
         .build_global();
 
-    let initial_settings = core::settings::Settings::load();
+    let initial_settings = AppController::load_settings();
     let window_size = initial_settings.window_size.unwrap_or([980.0, 820.0]);
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("PhotoPress")
         .with_inner_size(window_size)
         .with_min_inner_size([820.0, 640.0]);
-    if let Some(icon) = ui::app::window_icon() {
+    if let Some(icon) = icon::window_icon() {
         viewport = viewport.with_icon(icon);
     }
 
@@ -80,7 +80,7 @@ fn run_app(initial_folder: Option<PathBuf>) -> eframe::Result {
         "PhotoPress",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(ui::app::PhotoPressApp::new(
+            Ok(Box::new(PhotoPressApp::new(
                 cc,
                 initial_settings,
                 initial_folder,

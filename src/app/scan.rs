@@ -1,15 +1,15 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::options::{Naming, Options};
+use crate::domain::options::{Naming, Options, validate_subfolder};
+use crate::domain::plan::Job;
 
-/// A single input/output pair to process.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Job {
-    pub input: PathBuf,
-    pub output: PathBuf,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderStats {
+    pub files: usize,
+    pub total_bytes: u64,
 }
 
 pub fn is_jpeg(path: &Path) -> bool {
@@ -50,11 +50,23 @@ pub fn output_file_name(file_name: &OsStr, naming: Naming) -> OsString {
 /// subfolder. The output subfolder itself is never scanned, so repeated runs
 /// don't re-watermark their own output.
 pub fn collect_jobs(source: &Path, options: &Options) -> io::Result<Vec<Job>> {
-    let out_root = source.join(options.subfolder.trim());
+    let out_root = source.join(options.output.subfolder.trim());
     let mut jobs = Vec::new();
     walk(source, source, &out_root, options, &mut jobs)?;
     jobs.sort_by(|a, b| a.input.cmp(&b.input));
     Ok(jobs)
+}
+
+/// Validates the output subfolder and scans `source`, returning a summary for
+/// the UI. Errors are already user-facing strings.
+pub fn folder_stats(source: &Path, options: &Options) -> Result<FolderStats, String> {
+    validate_subfolder(&options.output.subfolder)?;
+    let jobs = collect_jobs(source, options)
+        .map_err(|error| format!("Cannot read the folder: {error}"))?;
+    Ok(FolderStats {
+        files: jobs.len(),
+        total_bytes: total_bytes(&jobs),
+    })
 }
 
 /// Sum of the file sizes of the jobs' inputs, in bytes.
@@ -83,7 +95,7 @@ fn walk(
             if path == *out_root {
                 continue;
             }
-            if options.recursive {
+            if options.output.recursive {
                 walk(root, &path, out_root, options, jobs)?;
             }
         } else if file_type.is_file() && is_jpeg(&path) {
@@ -95,7 +107,7 @@ fn walk(
             let relative_dir = relative.parent().unwrap_or(Path::new(""));
             let output = out_root
                 .join(relative_dir)
-                .join(output_file_name(file_name, options.naming));
+                .join(output_file_name(file_name, options.output.naming));
             jobs.push(Job {
                 input: path,
                 output,
@@ -172,10 +184,8 @@ mod tests {
     #[test]
     fn maps_outputs_preserving_structure_and_naming() {
         let dir = tree();
-        let options = Options {
-            naming: Naming::Suffix,
-            ..Options::default()
-        };
+        let mut options = Options::default();
+        options.output.naming = Naming::Suffix;
         let jobs = collect_jobs(dir.path(), &options).unwrap();
 
         let outputs: Vec<String> = jobs
@@ -202,10 +212,8 @@ mod tests {
     #[test]
     fn non_recursive_only_scans_top_level() {
         let dir = tree();
-        let options = Options {
-            recursive: false,
-            ..Options::default()
-        };
+        let mut options = Options::default();
+        options.output.recursive = false;
         let jobs = collect_jobs(dir.path(), &options).unwrap();
         assert_eq!(jobs.len(), 2);
     }

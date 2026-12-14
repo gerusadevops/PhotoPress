@@ -3,6 +3,14 @@ name = "PhotoPress"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "photopress"
+path = "src/lib.rs"
+
+[[bin]]
+name = "PhotoPress"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 bytes = "1.12.2"

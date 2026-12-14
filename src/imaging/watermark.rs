@@ -1,7 +1,7 @@
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, RgbaImage};
 
-use super::options::{Position, WatermarkSize};
+use crate::domain::options::{Position, WatermarkSize};
 
 /// Converts a watermark image to RGBA and, optionally, keys out a white
 /// background (common when the reference is a JPG logo).

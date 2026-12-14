@@ -1,0 +1,150 @@
+use std::sync::atomic::Ordering;
+
+use eframe::egui::{self, RichText};
+
+use crate::app::controller::AppController;
+use crate::domain::options::validate_subfolder;
+use crate::ui::app::PhotoPressApp;
+use crate::ui::format::{estimate_folder_output, format_bytes, percent_change};
+use crate::ui::state::{Notice, Running};
+use crate::ui::theme::{COLOR_ACCENT, COLOR_ERROR, COLOR_ON_ACCENT, COLOR_SUCCESS, FONT_BODY};
+
+impl PhotoPressApp {
+    pub(crate) fn can_process(&self) -> bool {
+        self.source_dir.is_some()
+            && self.options.has_work()
+            && validate_subfolder(&self.options.output.subfolder).is_ok()
+            && (!self.options.watermark.watermark_enabled || self.active_watermark().is_some())
+    }
+
+    pub(crate) fn start_processing(&mut self) -> Result<(), String> {
+        let source = self
+            .source_dir
+            .clone()
+            .ok_or("Choose a source folder first.")?;
+        validate_subfolder(&self.options.output.subfolder)?;
+        if !self.options.has_work() {
+            return Err("Enable at least one stage: Compression or Watermark.".to_string());
+        }
+        let watermark = if self.options.watermark.watermark_enabled {
+            Some(
+                self.active_watermark()
+                    .map(|(watermark, _)| watermark)
+                    .ok_or("Choose a watermark image first.")?,
+            )
+        } else {
+            None
+        };
+
+        let handle = AppController::start_batch(&source, &self.options, watermark)?;
+
+        self.running = Some(Running {
+            receiver: handle.receiver,
+            cancel: handle.cancel,
+            output_dir: handle.output_dir,
+            done: 0,
+            total: handle.total,
+            current: String::new(),
+        });
+        self.report = None;
+        self.notice = None;
+        Ok(())
+    }
+
+    pub(crate) fn action_section(&mut self, ui: &mut egui::Ui) {
+        let can_process = self.can_process();
+        let running = self.running.is_some();
+
+        let stats_text = self
+            .folder_stats
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .filter(|stats| stats.files > 0)
+            .map(|stats| {
+                if let Some(report) = &self.report
+                    && report.processed > 0
+                {
+                    let mut text = format!(
+                        "{} files · {} → {}",
+                        report.processed,
+                        format_bytes(report.input_bytes),
+                        format_bytes(report.output_bytes)
+                    );
+                    if report.input_bytes > 0 {
+                        text.push_str(&percent_change(report.output_bytes, report.input_bytes));
+                    }
+                    text
+                } else {
+                    let mut text = format!(
+                        "{} files · {}",
+                        stats.files,
+                        format_bytes(stats.total_bytes)
+                    );
+                    if let Some((estimated, original_size)) = self.preview_estimate() {
+                        let estimated_total =
+                            estimate_folder_output(stats.total_bytes, original_size, estimated);
+                        text.push_str(&format!(" → ≈ {} estimated", format_bytes(estimated_total)));
+                        text.push_str(&percent_change(estimated_total, stats.total_bytes));
+                    }
+                    text
+                }
+            });
+
+        let ready = can_process && !running;
+
+        ui.horizontal(|ui| {
+            let button = if ready {
+                egui::Button::new(
+                    RichText::new("Export Now")
+                        .size(FONT_BODY)
+                        .strong()
+                        .color(COLOR_ON_ACCENT),
+                )
+                .fill(COLOR_ACCENT)
+            } else {
+                egui::Button::new(RichText::new("Export Now").size(FONT_BODY).strong())
+            };
+            if ui.add_enabled(ready, button).clicked()
+                && let Err(error) = self.start_processing()
+            {
+                self.notice = Some(Notice::error(error));
+            }
+            if running
+                && ui.button("Cancel").clicked()
+                && let Some(job) = &self.running
+            {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(text) = stats_text {
+                ui.separator();
+                ui.label(text);
+            }
+        });
+
+        if let Some(running) = &self.running {
+            let fraction = if running.total == 0 {
+                0.0
+            } else {
+                running.done as f32 / running.total as f32
+            };
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .show_percentage()
+                    .animate(true),
+            );
+            ui.label(format!(
+                "{}/{}  {}",
+                running.done, running.total, running.current
+            ));
+        }
+
+        if let Some(notice) = &self.notice {
+            let color = if notice.is_error {
+                COLOR_ERROR
+            } else {
+                COLOR_SUCCESS
+            };
+            ui.colored_label(color, &notice.text);
+        }
+    }
+}

@@ -8,7 +8,7 @@ use image::{DynamicImage, RgbaImage};
 use img_parts::jpeg::Jpeg;
 use img_parts::{ImageEXIF, ImageICC};
 
-use super::options::ExifMode;
+use crate::domain::options::ExifMode;
 
 pub fn encode_jpeg(rgba: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     let rgb = DynamicImage::ImageRgba8(rgba.clone()).into_rgb8();

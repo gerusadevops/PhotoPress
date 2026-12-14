@@ -5,8 +5,8 @@ use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 
-use super::options::ExifMode;
-use super::process;
+use crate::domain::options::ExifMode;
+use crate::imaging::decode;
 
 /// Decodes a photo (honouring its EXIF orientation) and returns a small square
 /// center-cropped thumbnail. Uses the embedded EXIF thumbnail when present and
@@ -16,7 +16,7 @@ pub fn generate_square_thumbnail(path: &Path, edge: u32) -> Result<RgbaImage> {
     if let Some(image) = embedded_thumbnail(&bytes) {
         return Ok(square_thumbnail(&image, edge));
     }
-    let image = process::decode_upright(&bytes, ExifMode::OrientationOnly)?;
+    let image = decode::decode_upright(&bytes, ExifMode::OrientationOnly)?;
     Ok(square_thumbnail(&image, edge))
 }
 

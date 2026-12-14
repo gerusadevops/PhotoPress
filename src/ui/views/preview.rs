@@ -1,0 +1,518 @@
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::app::controller::AppController;
+use crate::app::estimate::estimate_jpeg_size;
+use crate::app::preview::compose_preview;
+use crate::domain::options::validate_subfolder;
+use crate::ui::app::PhotoPressApp;
+use crate::ui::state::{Preview, PreviewList, PreviewScanKey, THUMB_EDGE, ThumbState, step_index};
+use crate::ui::theme::{COLOR_ACCENT, COLOR_BORDER, COLOR_ERROR, COLOR_LABEL, COLOR_SURFACE_DARK};
+use crate::ui::widgets::{muted, texture_from_rgba};
+use crate::ui::workers::{PreviewRequest, ThumbnailRequest};
+
+const THUMB_DISPLAY: f32 = 32.0;
+const THUMB_GAP: f32 = 4.0;
+const THUMB_STRIP_HEIGHT: f32 = 44.0;
+
+impl PhotoPressApp {
+    pub(crate) fn update_preview(&mut self, ctx: &egui::Context) {
+        if validate_subfolder(&self.options.output.subfolder).is_err() {
+            self.preview = None;
+            self.preview_list = None;
+            return;
+        }
+        let Some(source_dir) = self.source_dir.clone() else {
+            self.preview = None;
+            self.preview_list = None;
+            return;
+        };
+
+        let scan_key = PreviewScanKey {
+            source: source_dir,
+            recursive: self.options.output.recursive,
+            subfolder: self.options.output.subfolder.trim().to_string(),
+        };
+
+        let scan_key_matches = self
+            .preview_list
+            .as_ref()
+            .is_some_and(|list| list.scan_key == scan_key);
+        if !scan_key_matches {
+            self.preview = None;
+            self.pending_preview = None;
+            self.preview_error = None;
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+            let jobs = match AppController::collect_jobs(&scan_key.source, &self.options) {
+                Ok(jobs) => jobs.into_iter().map(|job| job.input).collect::<Vec<_>>(),
+                Err(error) => {
+                    self.preview_list = Some(PreviewList {
+                        scan_key,
+                        jobs: Vec::new(),
+                        index: 0,
+                        error: Some(error),
+                        load_failed: true,
+                        failed: Vec::new(),
+                    });
+                    return;
+                }
+            };
+            let failed = vec![false; jobs.len()];
+            self.preview_list = Some(PreviewList {
+                scan_key,
+                jobs,
+                index: 0,
+                error: None,
+                load_failed: false,
+                failed,
+            });
+        }
+
+        let active_watermark = self.active_watermark();
+        let watermark_image = active_watermark
+            .as_ref()
+            .map(|(image, _)| Arc::clone(image));
+        let watermark_path = active_watermark.map(|(_, path)| path);
+
+        let Some(list) = self.preview_list.as_mut() else {
+            return;
+        };
+        if list.jobs.is_empty() {
+            list.error = Some("No JPG files found to preview.".to_string());
+            list.load_failed = true;
+            self.preview = None;
+            return;
+        }
+        if self.thumbnails.list_key.as_ref() != Some(&list.scan_key) {
+            self.thumbnails.generation = self.thumbnails.generation.wrapping_add(1);
+            self.thumbnails.list_key = Some(list.scan_key.clone());
+            self.thumbnails.states = (0..list.jobs.len()).map(|_| ThumbState::Pending).collect();
+            self.thumbnails.last_centered = None;
+        }
+        if list.index >= list.jobs.len() {
+            list.index = 0;
+        }
+        let target = list.jobs[list.index].clone();
+
+        let needs_reload = self.preview.as_ref().is_none_or(|preview| {
+            preview.path != target || preview.base_exif_mode != self.options.output.exif_mode
+        });
+
+        if !needs_reload {
+            let render_changed = self.preview.as_ref().is_some_and(|preview| {
+                preview.options != self.options || preview.watermark_path != watermark_path
+            });
+            if render_changed {
+                let Some(preview) = self.preview.as_mut() else {
+                    return;
+                };
+                let rendered = compose_preview(
+                    &preview.base,
+                    preview.original_width,
+                    preview.original_height,
+                    watermark_image.as_deref(),
+                    &self.options,
+                );
+                preview.estimated_bytes = estimate_jpeg_size(
+                    &rendered,
+                    &self.options,
+                    preview.original_width,
+                    preview.original_height,
+                );
+                preview.texture = texture_from_rgba(ctx, "preview", &rendered);
+                preview.options = self.options.clone();
+                preview.watermark_path = watermark_path;
+            }
+            return;
+        }
+
+        // Decode in a background thread; the UI shows the thumbnail meanwhile.
+        if list.load_failed {
+            return;
+        }
+        let request_key = (target.clone(), self.options.output.exif_mode);
+        if self.pending_preview.as_ref() == Some(&request_key) {
+            return;
+        }
+        self.pending_preview = Some(request_key);
+        self.preview_worker.send(PreviewRequest {
+            generation: self.preview_generation,
+            path: target,
+            exif_mode: self.options.output.exif_mode,
+        });
+    }
+
+    pub(crate) fn drain_preview_results(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.preview_worker.try_recv() {
+            if result.generation != self.preview_generation {
+                continue;
+            }
+            if self.pending_preview.as_ref() == Some(&(result.path.clone(), result.exif_mode)) {
+                self.pending_preview = None;
+            }
+            let current = self.preview_list.as_ref().and_then(|list| {
+                list.jobs
+                    .get(list.index)
+                    .map(|path| (list.index, path.clone()))
+            });
+            let Some((index, current_path)) = current else {
+                continue;
+            };
+            if result.path != current_path || result.exif_mode != self.options.output.exif_mode {
+                continue;
+            }
+
+            match result.result {
+                Ok(decoded) => {
+                    let active_watermark = self.active_watermark();
+                    let watermark_image = active_watermark
+                        .as_ref()
+                        .map(|(image, _)| Arc::clone(image));
+                    let watermark_path = active_watermark.map(|(_, path)| path);
+                    let rendered = compose_preview(
+                        &decoded.base,
+                        decoded.original_width,
+                        decoded.original_height,
+                        watermark_image.as_deref(),
+                        &self.options,
+                    );
+                    let estimated_bytes = estimate_jpeg_size(
+                        &rendered,
+                        &self.options,
+                        decoded.original_width,
+                        decoded.original_height,
+                    );
+                    let texture = texture_from_rgba(ctx, "preview", &rendered);
+                    self.preview = Some(Preview {
+                        path: result.path,
+                        base: decoded.base,
+                        original_width: decoded.original_width,
+                        original_height: decoded.original_height,
+                        base_exif_mode: result.exif_mode,
+                        options: self.options.clone(),
+                        watermark_path,
+                        estimated_bytes,
+                        texture,
+                    });
+                    self.preview_error = None;
+                    if let Some(list) = self.preview_list.as_mut() {
+                        list.error = None;
+                    }
+                }
+                Err(error) => {
+                    self.preview_error = Some(format!("{}: {error}", result.path.display()));
+                    self.preview = None;
+                    if let Some(list) = self.preview_list.as_mut() {
+                        if let Some(failed) = list.failed.get_mut(index) {
+                            *failed = true;
+                        }
+                        list.error = self.preview_error.clone();
+                        let len = list.jobs.len();
+                        let next =
+                            (1..len)
+                                .map(|offset| (index + offset) % len)
+                                .find(|candidate| {
+                                    !list.failed.get(*candidate).copied().unwrap_or(true)
+                                });
+                        match next {
+                            Some(next_index) => {
+                                list.index = next_index;
+                                list.load_failed = false;
+                            }
+                            None => list.load_failed = true,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn current_preview(&self) -> Option<&Preview> {
+        let list = self.preview_list.as_ref()?;
+        let target = list.jobs.get(list.index)?;
+        let preview = self.preview.as_ref()?;
+        if preview.path == *target && preview.base_exif_mode == self.options.output.exif_mode {
+            Some(preview)
+        } else {
+            None
+        }
+    }
+
+    /// Estimated output size of the previewed photo and its original size on
+    /// disk, used to extrapolate the folder total before processing.
+    pub(crate) fn preview_estimate(&self) -> Option<(u64, u64)> {
+        if !self.options.compression.compression_enabled {
+            return None;
+        }
+        let preview = self.current_preview()?;
+        let estimated = preview.estimated_bytes?;
+        let original_size = std::fs::metadata(&preview.path).ok()?.len();
+        if estimated == 0 || original_size == 0 {
+            return None;
+        }
+        Some((estimated, original_size))
+    }
+
+    pub(crate) fn drain_thumbnails(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.thumbnail_worker.try_recv() {
+            if result.generation != self.thumbnails.generation {
+                continue;
+            }
+            let Some(state) = self.thumbnails.states.get_mut(result.index) else {
+                continue;
+            };
+            match result.image {
+                Ok(raw) => {
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [THUMB_EDGE as usize, THUMB_EDGE as usize],
+                        &raw,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("thumb-{}", result.index),
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    *state = ThumbState::Ready(texture);
+                }
+                Err(_) => *state = ThumbState::Failed,
+            }
+        }
+    }
+
+    fn select_preview(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(list) = &mut self.preview_list else {
+            return;
+        };
+        if index >= list.jobs.len() {
+            return;
+        }
+        list.index = index;
+        list.load_failed = false;
+        list.error = None;
+        ctx.request_repaint();
+    }
+
+    fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
+        let ctx = ui.ctx().clone();
+        let mut clicked = None;
+
+        // Ask for the current photo's thumbnail first (used as preview placeholder).
+        if matches!(
+            self.thumbnails.states.get(current),
+            Some(ThumbState::Pending)
+        ) && let Some(path) = self
+            .preview_list
+            .as_ref()
+            .and_then(|list| list.jobs.get(current))
+        {
+            if let Some(state) = self.thumbnails.states.get_mut(current) {
+                *state = ThumbState::Loading;
+            }
+            self.thumbnail_worker.send(ThumbnailRequest {
+                generation: self.thumbnails.generation,
+                index: current,
+                path: path.clone(),
+            });
+        }
+
+        egui::ScrollArea::horizontal()
+            .id_salt("thumbnail-strip")
+            .max_height(THUMB_STRIP_HEIGHT)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = THUMB_GAP;
+                ui.horizontal(|ui| {
+                    let mut current_rect = None;
+                    for index in 0..len {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
+                            egui::Sense::click(),
+                        );
+                        let visible = ui.is_rect_visible(rect);
+                        if visible
+                            && matches!(
+                                self.thumbnails.states.get(index),
+                                Some(ThumbState::Pending)
+                            )
+                            && let Some(path) = self
+                                .preview_list
+                                .as_ref()
+                                .and_then(|list| list.jobs.get(index))
+                        {
+                            if let Some(state) = self.thumbnails.states.get_mut(index) {
+                                *state = ThumbState::Loading;
+                            }
+                            self.thumbnail_worker.send(ThumbnailRequest {
+                                generation: self.thumbnails.generation,
+                                index,
+                                path: path.clone(),
+                            });
+                        }
+
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, egui::CornerRadius::ZERO, COLOR_SURFACE_DARK);
+                        if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
+                        {
+                            painter.image(
+                                texture.id(),
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        let is_current = index == current;
+                        let (stroke_color, stroke_width) = if is_current {
+                            (COLOR_ACCENT, 2.0)
+                        } else if response.hovered() {
+                            (COLOR_LABEL, 1.0)
+                        } else {
+                            (COLOR_BORDER, 1.0)
+                        };
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(stroke_width, stroke_color),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        if response.clicked() {
+                            clicked = Some(index);
+                        }
+                        if is_current {
+                            current_rect = Some(rect);
+                        }
+                    }
+
+                    if self.thumbnails.last_centered != Some(current)
+                        && let Some(rect) = current_rect
+                    {
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                        self.thumbnails.last_centered = Some(current);
+                    }
+                });
+            });
+
+        if let Some(index) = clicked {
+            self.select_preview(&ctx, index);
+        }
+    }
+
+    pub(crate) fn step_preview(&mut self, ctx: &egui::Context, delta: isize) {
+        let Some(list) = &mut self.preview_list else {
+            return;
+        };
+        if list.jobs.is_empty() {
+            return;
+        }
+        list.index = step_index(list.index, list.jobs.len(), delta);
+        list.load_failed = false;
+        list.error = None;
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn preview_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(20, 22, 25))
+            .show(ui, |ui| {
+                let full_width = ui.available_width();
+                let full_height = ui.available_height();
+                ui.set_width(full_width);
+                ui.set_min_height(full_height);
+
+                let nav = self
+                    .preview_list
+                    .as_ref()
+                    .map(|list| (list.index, list.jobs.len()))
+                    .filter(|(_, len)| *len > 0);
+
+                if let Some((index, len)) = nav {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("→").on_hover_text("Next photo").clicked() {
+                                self.step_preview(ui.ctx(), 1);
+                            }
+                            ui.label(format!("{} / {}", index + 1, len));
+                            if ui.button("←").on_hover_text("Previous photo").clicked() {
+                                self.step_preview(ui.ctx(), -1);
+                            }
+                            let strip_width = ui.available_width();
+                            if strip_width > THUMB_DISPLAY {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(strip_width, THUMB_STRIP_HEIGHT),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        self.thumbnail_strip(ui, index, len);
+                                    },
+                                );
+                            }
+                        });
+                    });
+                }
+                ui.add_space(4.0);
+
+                const PREVIEW_FOOTER_HEIGHT: f32 = 22.0;
+                let max_width = ui.available_width();
+                let max_height = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(80.0);
+                let mut footer: Option<String> = None;
+
+                if let Some(preview) = self.current_preview() {
+                    let texture_size = preview.texture.resolution_vec2();
+                    // Fill the container while keeping the photo's aspect ratio.
+                    let scale = (max_width / texture_size.x).min(max_height / texture_size.y);
+                    ui.add(
+                        egui::Image::new(&preview.texture).fit_to_exact_size(texture_size * scale),
+                    );
+                    footer = Some(format!("{} — preview scaled down", preview.path.display()));
+                } else if let Some(list) = self
+                    .preview_list
+                    .as_ref()
+                    .filter(|list| !list.jobs.is_empty())
+                {
+                    let index = list.index.min(list.jobs.len() - 1);
+                    if let Some(path) = list.jobs.get(index) {
+                        let mut shown_thumbnail = false;
+                        if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
+                        {
+                            let texture_size = texture.resolution_vec2();
+                            let scale =
+                                (max_width / texture_size.x).min(max_height / texture_size.y);
+                            ui.add(
+                                egui::Image::new(texture).fit_to_exact_size(texture_size * scale),
+                            );
+                            shown_thumbnail = true;
+                        }
+                        if !shown_thumbnail {
+                            if let Some(error) = &self.preview_error {
+                                ui.colored_label(COLOR_ERROR, error);
+                            } else {
+                                ui.label(muted("Loading preview…"));
+                            }
+                        }
+                        footer = Some(format!("{} — loading…", path.display()));
+                    }
+                } else if let Some(error) = self
+                    .preview_list
+                    .as_ref()
+                    .and_then(|list| list.error.as_deref())
+                {
+                    ui.colored_label(COLOR_ERROR, error);
+                } else {
+                    ui.label(
+                        RichText::new("Choose a folder and a watermark image to see a preview.")
+                            .weak(),
+                    );
+                }
+
+                if let Some(text) = footer {
+                    let spacer = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(0.0);
+                    ui.add_space(spacer);
+                    ui.label(RichText::new(text).weak());
+                }
+            });
+    }
+}

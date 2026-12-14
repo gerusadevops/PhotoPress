@@ -4,19 +4,35 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use super::options::Options;
+use crate::domain::brand::CONFIG_DIR_NAME;
+use crate::domain::options::Options;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub schema_version: u32,
     pub options: Options,
     pub last_source_folder: Option<PathBuf>,
     pub last_watermark: Option<String>,
     pub window_size: Option<[f32; 2]>,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            options: Options::default(),
+            last_source_folder: None,
+            last_watermark: None,
+            window_size: None,
+        }
+    }
+}
+
 fn project_dirs() -> Option<ProjectDirs> {
-    ProjectDirs::from("", "", "PhotoPress")
+    ProjectDirs::from("", "", CONFIG_DIR_NAME)
 }
 
 pub fn config_dir() -> Option<PathBuf> {
@@ -37,10 +53,20 @@ impl Settings {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut settings = fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .unwrap_or_default();
+        settings.migrate();
+        settings
+    }
+
+    /// Brings older settings files up to the current schema version. Future
+    /// breaking renames can be handled before bumping `SETTINGS_SCHEMA_VERSION`.
+    fn migrate(&mut self) {
+        if self.schema_version < SETTINGS_SCHEMA_VERSION {
+            self.schema_version = SETTINGS_SCHEMA_VERSION;
+        }
     }
 
     pub fn save(&self) {
@@ -60,16 +86,36 @@ impl Settings {
             return;
         };
         let temp = path.with_extension("json.tmp");
-        if fs::write(&temp, json).is_ok() {
+        if crate::infra::fs::write_atomic(&temp, json.as_bytes()).is_ok() {
             let _ = fs::rename(&temp, path);
         }
+    }
+}
+
+/// Abstraction over settings persistence so UI and application code can be
+/// tested without touching the user's real configuration directory.
+pub trait SettingsStore {
+    fn load(&self) -> Settings;
+    fn save(&self, settings: &Settings);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileSettingsStore;
+
+impl SettingsStore for FileSettingsStore {
+    fn load(&self) -> Settings {
+        Settings::load()
+    }
+
+    fn save(&self, settings: &Settings) {
+        settings.save();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::options::SizeMode;
+    use crate::domain::options::SizeMode;
 
     #[test]
     fn settings_round_trip_through_json() {
@@ -77,9 +123,9 @@ mod tests {
         let path = dir.path().join("settings.json");
 
         let mut settings = Settings::default();
-        settings.options.size_mode = SizeMode::Pixels;
-        settings.options.scale_px = 333;
-        settings.options.subfolder = "exports".to_string();
+        settings.options.watermark.size_mode = SizeMode::Pixels;
+        settings.options.watermark.scale_px = 333;
+        settings.options.output.subfolder = "exports".to_string();
         settings.last_source_folder = Some(PathBuf::from("/photos"));
         settings.last_watermark = Some("logo.png".to_string());
         settings.window_size = Some([1200.0, 800.0]);
@@ -100,14 +146,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_use_defaults() {
+    fn missing_fields_use_defaults_and_migrate_schema_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, r#"{"options":{"jpeg_quality":75}}"#).unwrap();
 
         let settings = Settings::load_from(&path);
-        assert_eq!(settings.options.jpeg_quality, 75);
-        assert_eq!(settings.options.scale_pct, 20);
+        assert_eq!(settings.options.compression.jpeg_quality, 75);
+        assert_eq!(settings.options.watermark.scale_pct, 20);
         assert_eq!(settings.window_size, None);
+        assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
     }
 }
