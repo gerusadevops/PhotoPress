@@ -44,6 +44,10 @@ pub struct PhotoPressApp {
     source_dir: Option<PathBuf>,
     thumbnail_worker: ThumbnailWorker,
     thumbnails: Thumbnails,
+    preview_worker: PreviewWorker,
+    preview_generation: u64,
+    pending_preview: Option<(PathBuf, ExifMode)>,
+    preview_error: Option<String>,
     watermark_path: Option<PathBuf>,
     watermark_source: Option<DynamicImage>,
     watermark_prepared: Option<(bool, Arc<RgbaImage>)>,
@@ -76,6 +80,7 @@ struct PreviewList {
     index: usize,
     error: Option<String>,
     load_failed: bool,
+    failed: Vec<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,23 +135,95 @@ enum ThumbState {
 fn spawn_thumbnail_worker(ctx: egui::Context) -> ThumbnailWorker {
     let (job_tx, job_rx) = channel::<ThumbnailRequest>();
     let (result_tx, result_rx) = channel::<ThumbnailResult>();
+    let threads = std::thread::available_parallelism().map_or(2, |p| p.get().clamp(1, 4));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .ok();
+
     std::thread::spawn(move || {
         while let Ok(request) = job_rx.recv() {
-            let image = thumbs::generate_square_thumbnail(&request.path, THUMB_EDGE)
-                .map(RgbaImage::into_raw)
-                .map_err(|error| format!("{error:#}"));
-            let result = ThumbnailResult {
-                generation: request.generation,
-                index: request.index,
-                image,
+            let result_tx = result_tx.clone();
+            let ctx = ctx.clone();
+            let task = move || {
+                let image = thumbs::generate_square_thumbnail(&request.path, THUMB_EDGE)
+                    .map(RgbaImage::into_raw)
+                    .map_err(|error| format!("{error:#}"));
+                let result = ThumbnailResult {
+                    generation: request.generation,
+                    index: request.index,
+                    image,
+                };
+                if result_tx.send(result).is_ok() {
+                    ctx.request_repaint();
+                }
             };
-            if result_tx.send(result).is_err() {
+            match &pool {
+                Some(pool) => pool.spawn(task),
+                None => task(),
+            }
+        }
+    });
+
+    ThumbnailWorker { job_tx, result_rx }
+}
+
+struct PreviewWorker {
+    request_tx: Sender<PreviewRequest>,
+    result_rx: Receiver<PreviewResult>,
+}
+
+struct PreviewRequest {
+    generation: u64,
+    path: PathBuf,
+    exif_mode: ExifMode,
+}
+
+struct PreviewResult {
+    generation: u64,
+    path: PathBuf,
+    exif_mode: ExifMode,
+    result: Result<DecodedPreview, String>,
+}
+
+struct DecodedPreview {
+    base: DynamicImage,
+    original_width: u32,
+    original_height: u32,
+}
+
+fn spawn_preview_worker(ctx: egui::Context) -> PreviewWorker {
+    let (request_tx, request_rx) = channel::<PreviewRequest>();
+    let (result_tx, result_rx) = channel::<PreviewResult>();
+    std::thread::spawn(move || {
+        while let Ok(mut request) = request_rx.recv() {
+            // Latest request wins: drop queued requests superseded while waiting.
+            while let Ok(newer) = request_rx.try_recv() {
+                request = newer;
+            }
+            let result = load_preview_base(&request.path, request.exif_mode).map(
+                |(base, original_width, original_height)| DecodedPreview {
+                    base,
+                    original_width,
+                    original_height,
+                },
+            );
+            let message = PreviewResult {
+                generation: request.generation,
+                path: request.path,
+                exif_mode: request.exif_mode,
+                result,
+            };
+            if result_tx.send(message).is_err() {
                 break;
             }
             ctx.request_repaint();
         }
     });
-    ThumbnailWorker { job_tx, result_rx }
+    PreviewWorker {
+        request_tx,
+        result_rx,
+    }
 }
 
 struct Running {
@@ -185,6 +262,10 @@ impl PhotoPressApp {
             source_dir: None,
             thumbnail_worker: spawn_thumbnail_worker(cc.egui_ctx.clone()),
             thumbnails: Thumbnails::new(),
+            preview_worker: spawn_preview_worker(cc.egui_ctx.clone()),
+            preview_generation: 0,
+            pending_preview: None,
+            preview_error: None,
             watermark_path: None,
             watermark_source: None,
             watermark_prepared: None,
@@ -287,32 +368,32 @@ impl PhotoPressApp {
             .as_ref()
             .is_some_and(|list| list.scan_key == scan_key);
         if !scan_key_matches {
+            self.preview = None;
+            self.pending_preview = None;
+            self.preview_error = None;
+            self.preview_generation = self.preview_generation.wrapping_add(1);
             let jobs = match scan::collect_jobs(&scan_key.source, &self.options) {
                 Ok(jobs) => jobs.into_iter().map(|job| job.input).collect::<Vec<_>>(),
                 Err(error) => {
-                    self.preview = None;
                     self.preview_list = Some(PreviewList {
                         scan_key,
                         jobs: Vec::new(),
                         index: 0,
                         error: Some(format!("Cannot read the folder: {error}")),
                         load_failed: true,
+                        failed: Vec::new(),
                     });
                     return;
                 }
             };
-            let index = self
-                .preview
-                .as_ref()
-                .and_then(|preview| jobs.iter().position(|path| *path == preview.path))
-                .unwrap_or(0);
-            self.preview = None;
+            let failed = vec![false; jobs.len()];
             self.preview_list = Some(PreviewList {
                 scan_key,
                 jobs,
-                index,
+                index: 0,
                 error: None,
                 load_failed: false,
+                failed,
             });
         }
 
@@ -374,58 +455,116 @@ impl PhotoPressApp {
             return;
         }
 
-        // Avoid retrying a list where every file failed to decode.
+        // Decode in a background thread; the UI shows the thumbnail meanwhile.
         if list.load_failed {
             return;
         }
+        let request_key = (target.clone(), self.options.exif_mode);
+        if self.pending_preview.as_ref() == Some(&request_key) {
+            return;
+        }
+        self.pending_preview = Some(request_key);
+        let _ = self.preview_worker.request_tx.send(PreviewRequest {
+            generation: self.preview_generation,
+            path: target,
+            exif_mode: self.options.exif_mode,
+        });
+    }
 
-        let len = list.jobs.len();
-        let start = list.index;
-        let mut last_error = None;
-        for offset in 0..len {
-            let index = (start + offset) % len;
-            let path = list.jobs[index].clone();
-            match load_preview_base(&path, self.options.exif_mode) {
-                Ok((base, original_width, original_height)) => {
+    fn drain_preview_results(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.preview_worker.result_rx.try_recv() {
+            if result.generation != self.preview_generation {
+                continue;
+            }
+            if self.pending_preview.as_ref() == Some(&(result.path.clone(), result.exif_mode)) {
+                self.pending_preview = None;
+            }
+            let current = self.preview_list.as_ref().and_then(|list| {
+                list.jobs
+                    .get(list.index)
+                    .map(|path| (list.index, path.clone()))
+            });
+            let Some((index, current_path)) = current else {
+                continue;
+            };
+            if result.path != current_path || result.exif_mode != self.options.exif_mode {
+                continue;
+            }
+
+            match result.result {
+                Ok(decoded) => {
+                    let active_watermark = self.active_watermark();
+                    let watermark_image = active_watermark
+                        .as_ref()
+                        .map(|(image, _)| Arc::clone(image));
+                    let watermark_path = active_watermark.map(|(_, path)| path);
                     let rendered = compose_preview(
-                        &base,
+                        &decoded.base,
                         watermark_image.as_deref(),
                         &self.options,
-                        original_width,
-                        original_height,
+                        decoded.original_width,
+                        decoded.original_height,
                     );
                     let estimated_bytes = estimate_jpeg_size(
                         &rendered,
                         &self.options,
-                        original_width,
-                        original_height,
+                        decoded.original_width,
+                        decoded.original_height,
                     );
                     let texture = texture_from_rgba(ctx, "preview", &rendered);
-                    list.index = index;
-                    list.error = None;
-                    list.load_failed = false;
                     self.preview = Some(Preview {
-                        path,
-                        base,
-                        original_width,
-                        original_height,
-                        base_exif_mode: self.options.exif_mode,
+                        path: result.path,
+                        base: decoded.base,
+                        original_width: decoded.original_width,
+                        original_height: decoded.original_height,
+                        base_exif_mode: result.exif_mode,
                         options: self.options.clone(),
                         watermark_path,
                         estimated_bytes,
                         texture,
                     });
-                    return;
+                    self.preview_error = None;
+                    if let Some(list) = self.preview_list.as_mut() {
+                        list.error = None;
+                    }
                 }
                 Err(error) => {
-                    last_error = Some(format!("{}: {error}", path.display()));
+                    self.preview_error = Some(format!("{}: {error}", result.path.display()));
+                    self.preview = None;
+                    if let Some(list) = self.preview_list.as_mut() {
+                        if let Some(failed) = list.failed.get_mut(index) {
+                            *failed = true;
+                        }
+                        list.error = self.preview_error.clone();
+                        let len = list.jobs.len();
+                        let next =
+                            (1..len)
+                                .map(|offset| (index + offset) % len)
+                                .find(|candidate| {
+                                    !list.failed.get(*candidate).copied().unwrap_or(true)
+                                });
+                        match next {
+                            Some(next_index) => {
+                                list.index = next_index;
+                                list.load_failed = false;
+                            }
+                            None => list.load_failed = true,
+                        }
+                    }
                 }
             }
         }
+    }
 
-        list.error = last_error;
-        list.load_failed = true;
-        self.preview = None;
+    fn current_preview(&self) -> Option<&Preview> {
+        let list = self.preview_list.as_ref()?;
+        let target = list.jobs.get(list.index)?;
+        let preview = self.preview.as_ref()?;
+        if preview.path == *target && preview.base_exif_mode == self.options.exif_mode {
+            Some(preview)
+        } else {
+            None
+        }
     }
 
     fn active_watermark(&self) -> Option<(Arc<RgbaImage>, PathBuf)> {
@@ -443,7 +582,7 @@ impl PhotoPressApp {
         if !self.options.compression_enabled {
             return None;
         }
-        let preview = self.preview.as_ref()?;
+        let preview = self.current_preview()?;
         let estimated = preview.estimated_bytes?;
         let original_size = std::fs::metadata(&preview.path).ok()?.len();
         if estimated == 0 || original_size == 0 {
@@ -494,6 +633,25 @@ impl PhotoPressApp {
     fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
         let ctx = ui.ctx().clone();
         let mut clicked = None;
+
+        // Ask for the current photo's thumbnail first (used as preview placeholder).
+        if matches!(
+            self.thumbnails.states.get(current),
+            Some(ThumbState::Pending)
+        ) && let Some(path) = self
+            .preview_list
+            .as_ref()
+            .and_then(|list| list.jobs.get(current))
+        {
+            if let Some(state) = self.thumbnails.states.get_mut(current) {
+                *state = ThumbState::Loading;
+            }
+            let _ = self.thumbnail_worker.job_tx.send(ThumbnailRequest {
+                generation: self.thumbnails.generation,
+                index: current,
+                path: path.clone(),
+            });
+        }
 
         egui::ScrollArea::horizontal()
             .id_salt("thumbnail-strip")
@@ -777,8 +935,7 @@ impl PhotoPressApp {
 
                     ui.label(option_label("Estimated size"));
                     match self
-                        .preview
-                        .as_ref()
+                        .current_preview()
                         .and_then(|preview| preview.estimated_bytes)
                     {
                         Some(bytes) => {
@@ -1029,15 +1186,42 @@ impl PhotoPressApp {
                 let max_height = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(80.0);
                 let mut footer: Option<String> = None;
 
-                if let Some(preview) = &self.preview {
+                if let Some(preview) = self.current_preview() {
                     let texture_size = preview.texture.resolution_vec2();
-                    let scale = (max_width / texture_size.x)
-                        .min(max_height / texture_size.y)
-                        .min(1.0);
+                    // Fill the container while keeping the photo's aspect ratio.
+                    let scale = (max_width / texture_size.x).min(max_height / texture_size.y);
                     ui.add(
                         egui::Image::new(&preview.texture).fit_to_exact_size(texture_size * scale),
                     );
                     footer = Some(format!("{} — preview scaled down", preview.path.display()));
+                } else if let Some(list) = self
+                    .preview_list
+                    .as_ref()
+                    .filter(|list| !list.jobs.is_empty())
+                {
+                    let index = list.index.min(list.jobs.len() - 1);
+                    if let Some(path) = list.jobs.get(index) {
+                        let mut shown_thumbnail = false;
+                        if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
+                        {
+                            let texture_size = texture.resolution_vec2();
+                            let scale = (max_width / texture_size.x)
+                                .min(max_height / texture_size.y)
+                                .min(4.0);
+                            ui.add(
+                                egui::Image::new(texture).fit_to_exact_size(texture_size * scale),
+                            );
+                            shown_thumbnail = true;
+                        }
+                        if !shown_thumbnail {
+                            if let Some(error) = &self.preview_error {
+                                ui.colored_label(Color32::from_rgb(230, 110, 110), error);
+                            } else {
+                                ui.label(muted("Loading preview…"));
+                            }
+                        }
+                        footer = Some(format!("{} — loading…", path.display()));
+                    }
                 } else if let Some(error) = self
                     .preview_list
                     .as_ref()
@@ -1203,6 +1387,7 @@ impl eframe::App for PhotoPressApp {
         self.drain_messages();
         self.sync_watermark();
         self.ensure_watermark_texture(&ctx);
+        self.drain_preview_results(&ctx);
         self.update_preview(&ctx);
         self.drain_thumbnails(&ctx);
 
