@@ -1,7 +1,57 @@
+use std::path::{Path, PathBuf};
+
 mod core;
 mod ui;
 
+#[derive(Debug, PartialEq)]
+enum CliAction {
+    InstallMenu,
+    UninstallMenu,
+    Open(Option<PathBuf>),
+}
+
+fn parse_args(args: &[String]) -> CliAction {
+    if args.iter().any(|arg| arg == "--install-context-menu") {
+        return CliAction::InstallMenu;
+    }
+    if args.iter().any(|arg| arg == "--uninstall-context-menu") {
+        return CliAction::UninstallMenu;
+    }
+    let folder = args
+        .iter()
+        .find(|arg| !arg.starts_with('-') && Path::new(arg).is_dir())
+        .map(PathBuf::from);
+    CliAction::Open(folder)
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args) {
+        CliAction::InstallMenu => {
+            match core::integration::install() {
+                Ok(()) => println!("PhotoPress was added to the folder context menu."),
+                Err(error) => {
+                    eprintln!("Could not install the folder context menu entry: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
+        CliAction::UninstallMenu => {
+            match core::integration::uninstall() {
+                Ok(()) => println!("PhotoPress was removed from the folder context menu."),
+                Err(error) => {
+                    eprintln!("Could not remove the folder context menu entry: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
+        CliAction::Open(initial_folder) => run_app(initial_folder),
+    }
+}
+
+fn run_app(initial_folder: Option<PathBuf>) -> eframe::Result {
     ui::app::install_platform_icon();
 
     // Default worker count to the number of logical processors.
@@ -29,6 +79,52 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "PhotoPress",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::app::PhotoPressApp::new(cc, initial_settings)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::app::PhotoPressApp::new(
+                cc,
+                initial_settings,
+                initial_folder,
+            )))
+        }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_handles_flags() {
+        assert_eq!(
+            parse_args(&args(&["--install-context-menu"])),
+            CliAction::InstallMenu
+        );
+        assert_eq!(
+            parse_args(&args(&["--uninstall-context-menu"])),
+            CliAction::UninstallMenu
+        );
+    }
+
+    #[test]
+    fn parse_args_finds_an_existing_folder_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        assert_eq!(
+            parse_args(&args(&["-psn_0_123", &path])),
+            CliAction::Open(Some(dir.path().to_path_buf()))
+        );
+    }
+
+    #[test]
+    fn parse_args_ignores_flags_and_missing_paths() {
+        assert_eq!(
+            parse_args(&args(&["-psn_0_123", "/path/that/does/not/exist"])),
+            CliAction::Open(None)
+        );
+        assert_eq!(parse_args(&args(&[])), CliAction::Open(None));
+    }
 }

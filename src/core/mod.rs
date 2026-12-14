@@ -1,4 +1,5 @@
 pub mod encode;
+pub mod integration;
 pub mod library;
 pub mod options;
 pub mod process;

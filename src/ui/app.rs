@@ -8,6 +8,7 @@ use eframe::egui::{self, Color32, RichText, TextureHandle};
 use image::{DynamicImage, RgbaImage};
 
 use crate::core::encode;
+use crate::core::integration;
 use crate::core::library;
 use crate::core::options::{
     ExifMode, Naming, Options, Position, SizeMode, WatermarkSize, validate_subfolder,
@@ -268,7 +269,11 @@ impl Notice {
 }
 
 impl PhotoPressApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        initial_folder: Option<PathBuf>,
+    ) -> Self {
         configure_appearance(&cc.egui_ctx);
         let mut app = Self {
             source_dir: None,
@@ -303,6 +308,11 @@ impl PhotoPressApp {
             if path.is_file() {
                 app.load_watermark_file(path);
             }
+        }
+        if let Some(folder) = initial_folder {
+            app.last_source_folder = Some(folder.clone());
+            app.source_dir = Some(folder);
+            app.refresh_count();
         }
         app
     }
@@ -1021,6 +1031,42 @@ impl PhotoPressApp {
                     }
                     None => {
                         ui.label(muted("No folder selected"));
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                let installed = integration::is_installed();
+                let label = if installed {
+                    "Remove from folder menu"
+                } else {
+                    "Add to folder menu"
+                };
+                if ui
+                    .small_button(label)
+                    .on_hover_text("Show 'Open with PhotoPress' when right-clicking folders")
+                    .clicked()
+                {
+                    let result = if installed {
+                        integration::uninstall()
+                    } else {
+                        integration::install()
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.notice = Some(Notice {
+                                text: if installed {
+                                    "Removed from the folder menu.".to_string()
+                                } else {
+                                    "Added to the folder menu.".to_string()
+                                },
+                                is_error: false,
+                            });
+                        }
+                        Err(error) => {
+                            self.notice = Some(Notice::error(format!(
+                                "Could not update the folder menu: {error:#}"
+                            )));
+                        }
                     }
                 }
             });
