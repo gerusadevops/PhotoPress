@@ -2,17 +2,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, TextureHandle};
 use image::{DynamicImage, RgbaImage};
 
 use crate::core::encode;
+use crate::core::library;
 use crate::core::options::{
     ExifMode, Naming, Options, Position, SizeMode, WatermarkSize, validate_subfolder,
 };
 use crate::core::process::{self, Message, Report};
 use crate::core::scan;
+use crate::core::settings::Settings;
 use crate::core::thumbs;
 use crate::core::watermark;
 
@@ -52,8 +54,12 @@ pub struct PhotoPressApp {
     watermark_source: Option<DynamicImage>,
     watermark_prepared: Option<(bool, Arc<RgbaImage>)>,
     watermark_texture: Option<TextureHandle>,
+    watermark_library: Vec<WatermarkEntry>,
     icon_texture: Option<TextureHandle>,
     options: Options,
+    last_source_folder: Option<PathBuf>,
+    saved_settings: Settings,
+    last_window_save: Instant,
     folder_stats: Option<Result<FolderStats, String>>,
     preview: Option<Preview>,
     preview_list: Option<PreviewList>,
@@ -88,6 +94,12 @@ struct PreviewScanKey {
     source: PathBuf,
     recursive: bool,
     subfolder: String,
+}
+
+struct WatermarkEntry {
+    path: PathBuf,
+    name: String,
+    texture: Option<TextureHandle>,
 }
 
 struct ThumbnailWorker {
@@ -256,9 +268,9 @@ impl Notice {
 }
 
 impl PhotoPressApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
         configure_appearance(&cc.egui_ctx);
-        Self {
+        let mut app = Self {
             source_dir: None,
             thumbnail_worker: spawn_thumbnail_worker(cc.egui_ctx.clone()),
             thumbnails: Thumbnails::new(),
@@ -270,15 +282,29 @@ impl PhotoPressApp {
             watermark_source: None,
             watermark_prepared: None,
             watermark_texture: None,
+            watermark_library: Vec::new(),
             icon_texture: load_icon_texture(&cc.egui_ctx),
-            options: Options::default(),
+            options: settings.options.clone(),
+            last_source_folder: settings.last_source_folder.clone(),
+            saved_settings: settings.clone(),
+            last_window_save: Instant::now(),
             folder_stats: None,
             preview: None,
             preview_list: None,
             running: None,
             report: None,
             notice: None,
+        };
+        app.refresh_watermark_library(&cc.egui_ctx);
+        if let Some(name) = settings.last_watermark
+            && let Some(dir) = library::directory()
+        {
+            let path = dir.join(name);
+            if path.is_file() {
+                app.load_watermark_file(path);
+            }
         }
+        app
     }
 
     fn drain_messages(&mut self) {
@@ -827,12 +853,15 @@ impl PhotoPressApp {
     }
 
     fn choose_folder(&mut self) {
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("Choose the folder that contains your JPGs")
-            .pick_folder()
-        else {
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Choose the folder that contains your JPGs");
+        if let Some(dir) = self.last_source_folder.as_ref().filter(|dir| dir.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else {
             return;
         };
+        self.last_source_folder = Some(dir.clone());
         self.source_dir = Some(dir);
         self.preview = None;
         self.preview_list = None;
@@ -841,14 +870,31 @@ impl PhotoPressApp {
         self.refresh_count();
     }
 
-    fn choose_watermark(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn choose_watermark(&mut self, ctx: &egui::Context) {
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Choose the watermark image")
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
-            .pick_file()
-        else {
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]);
+        if let Some(dir) = library::directory().filter(|dir| dir.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
             return;
         };
+        match library::import(&path) {
+            Ok(copied) => {
+                self.refresh_watermark_library(ctx);
+                self.load_watermark_file(copied);
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!(
+                    "Could not copy the watermark to the library: {error}"
+                )));
+                self.load_watermark_file(path);
+            }
+        }
+    }
+
+    fn load_watermark_file(&mut self, path: PathBuf) {
         match image::open(&path) {
             Ok(image) => {
                 self.watermark_path = Some(path);
@@ -869,6 +915,92 @@ impl PhotoPressApp {
                     "Could not load the watermark image: {error}"
                 )));
             }
+        }
+    }
+
+    fn refresh_watermark_library(&mut self, ctx: &egui::Context) {
+        self.watermark_library = library::list()
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let texture = image::open(&path).ok().map(|image| {
+                    texture_from_dynamic(ctx, &format!("watermark-library-{name}"), &image, 48)
+                });
+                WatermarkEntry {
+                    path,
+                    name,
+                    texture,
+                }
+            })
+            .collect();
+    }
+
+    fn remove_current_library_watermark(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.watermark_path.clone() else {
+            return;
+        };
+        match library::remove(&path) {
+            Ok(()) => {
+                self.watermark_path = None;
+                self.watermark_source = None;
+                self.watermark_prepared = None;
+                self.watermark_texture = None;
+                self.refresh_watermark_library(ctx);
+                self.notice = Some(Notice {
+                    text: "Watermark removed from the library.".to_string(),
+                    is_error: false,
+                });
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!(
+                    "Could not remove the watermark: {error}"
+                )));
+            }
+        }
+    }
+
+    fn library_watermark_name(&self) -> Option<String> {
+        self.watermark_path.as_ref().and_then(|path| {
+            if library::is_in_library(path) {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn persist_settings(&mut self, ctx: &egui::Context) {
+        let window_size = ctx.input(|input| {
+            let viewport = input.viewport();
+            if viewport.minimized == Some(true) {
+                None
+            } else {
+                viewport
+                    .inner_rect
+                    .map(|rect| [rect.width(), rect.height()])
+                    .filter(|size| size[0] >= 100.0 && size[1] >= 100.0)
+            }
+        });
+        let current = Settings {
+            options: self.options.clone(),
+            last_source_folder: self.last_source_folder.clone(),
+            last_watermark: self.library_watermark_name(),
+            window_size: window_size.or(self.saved_settings.window_size),
+        };
+        if current == self.saved_settings {
+            return;
+        }
+        let content_changed = current.options != self.saved_settings.options
+            || current.last_source_folder != self.saved_settings.last_source_folder
+            || current.last_watermark != self.saved_settings.last_watermark;
+        if content_changed || self.last_window_save.elapsed() >= Duration::from_millis(500) {
+            current.save();
+            self.saved_settings = current;
+            self.last_window_save = Instant::now();
         }
     }
 
@@ -980,9 +1112,10 @@ impl PhotoPressApp {
                 return;
             }
             ui.add_space(4.0);
+            let mut remove_selected = false;
             ui.horizontal(|ui| {
                 if ui.button("Choose image…").clicked() {
-                    self.choose_watermark();
+                    self.choose_watermark(ui.ctx());
                 }
                 match &self.watermark_path {
                     Some(path) => {
@@ -991,14 +1124,30 @@ impl PhotoPressApp {
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| path.display().to_string()),
                         );
+                        if library::is_in_library(path)
+                            && ui
+                                .small_button("Remove")
+                                .on_hover_text("Delete this watermark from the library")
+                                .clicked()
+                        {
+                            remove_selected = true;
+                        }
                     }
                     None => {
                         ui.label(muted("No watermark selected"));
                     }
                 }
             });
+            if remove_selected {
+                self.remove_current_library_watermark(ui.ctx());
+            }
             if let Some(texture) = &self.watermark_texture {
                 ui.add(egui::Image::new(texture).max_height(56.0));
+            }
+            if !self.watermark_library.is_empty() {
+                ui.add_space(2.0);
+                ui.label(option_label("Saved watermarks"));
+                self.watermark_gallery(ui);
             }
             ui.add_space(4.0);
             egui::Grid::new("watermark-grid")
@@ -1062,6 +1211,66 @@ impl PhotoPressApp {
                     ui.end_row();
                 });
         });
+    }
+
+    fn watermark_gallery(&mut self, ui: &mut egui::Ui) {
+        let mut selected: Option<usize> = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("watermark-gallery")
+            .max_height(46.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for index in 0..self.watermark_library.len() {
+                        let entry = &self.watermark_library[index];
+                        let is_current = self.watermark_path.as_ref() == Some(&entry.path);
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            Color32::from_rgb(34, 38, 43),
+                        );
+                        if let Some(texture) = &entry.texture {
+                            painter.image(
+                                texture.id(),
+                                rect.shrink(2.0),
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        }
+                        let (color, width) = if is_current {
+                            (COLOR_ACCENT, 2.0)
+                        } else if response.hovered() {
+                            (COLOR_LABEL, 1.0)
+                        } else {
+                            (Color32::from_rgb(64, 70, 78), 1.0)
+                        };
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(width, color),
+                            egui::StrokeKind::Inside,
+                        );
+                        if response.on_hover_text(&entry.name).clicked() {
+                            selected = Some(index);
+                        }
+                    }
+                });
+            });
+        if let Some(index) = selected
+            && let Some(path) = self
+                .watermark_library
+                .get(index)
+                .map(|entry| entry.path.clone())
+        {
+            self.load_watermark_file(path);
+        }
     }
 
     fn output_section(&mut self, ui: &mut egui::Ui) {
@@ -1205,9 +1414,8 @@ impl PhotoPressApp {
                         if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
                         {
                             let texture_size = texture.resolution_vec2();
-                            let scale = (max_width / texture_size.x)
-                                .min(max_height / texture_size.y)
-                                .min(4.0);
+                            let scale =
+                                (max_width / texture_size.x).min(max_height / texture_size.y);
                             ui.add(
                                 egui::Image::new(texture).fit_to_exact_size(texture_size * scale),
                             );
@@ -1441,9 +1649,21 @@ impl eframe::App for PhotoPressApp {
             });
         });
 
+        self.persist_settings(&ctx);
+
         if self.running.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+
+    fn on_exit(&mut self) {
+        let settings = Settings {
+            options: self.options.clone(),
+            last_source_folder: self.last_source_folder.clone(),
+            last_watermark: self.library_watermark_name(),
+            window_size: self.saved_settings.window_size,
+        };
+        settings.save();
     }
 }
 

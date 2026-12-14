@@ -1,7 +1,10 @@
 use std::path::{Component, Path};
 
+use serde::{Deserialize, Serialize};
+
 /// Where the watermark is placed on each photo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Position {
     TopLeft,
     TopCenter,
@@ -40,7 +43,8 @@ impl Position {
 }
 
 /// How output file names are derived from the originals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Naming {
     Same,
     Suffix,
@@ -60,7 +64,8 @@ impl Naming {
 }
 
 /// What to do with the metadata of the original file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExifMode {
     /// Copy the original EXIF block and clear the orientation tag (pixels are rotated).
     Preserve,
@@ -82,7 +87,8 @@ impl ExifMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SizeMode {
     Percent,
     Pixels,
@@ -106,7 +112,8 @@ pub enum WatermarkSize {
     Pixels(u32),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Options {
     pub position: Position,
     pub size_mode: SizeMode,
