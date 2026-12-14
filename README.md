@@ -1,85 +1,89 @@
 <p align="center">
-  <img src="assets/icon.png" alt="Icono de PhotoPress" width="128" />
+  <img src="assets/icon.png" alt="PhotoPress icon" width="128" />
 </p>
 
 <h1 align="center">PhotoPress</h1>
 
 <p align="center">
-  <strong>Comprime y marca de agua lotes de fotos JPEG en tu escritorio, de forma rápida, privada y sin subir nada a internet.</strong>
+  <strong>Compress and watermark batches of JPEG photos on your desktop — fast, private, and without uploading anything to the internet.</strong>
 </p>
 
 <p align="center">
-  <strong>100 % gratis y de código abierto</strong> · Sin cuentas, sin anuncios y sin límites ocultos.
+  <strong>100% free and open source</strong> · No accounts, no ads, and no hidden limits.
 </p>
 
-## ¿Qué es PhotoPress?
+## What is PhotoPress?
 
-PhotoPress es una aplicación de escritorio nativa, ligera y multiplataforma, **gratis y open source**, para preparar fotografías JPEG antes de publicarlas o compartirlas. Permite combinar dos etapas en una sola pasada —**compresión/redimensionado** y **marca de agua**— con previsualización en tiempo real, procesamiento por lotes en paralelo y control total sobre la carpeta de salida y los metadatos.
+PhotoPress is a native, lightweight, cross-platform desktop application, **free and open source**, for preparing JPEG photographs before publishing or sharing them. It lets you combine two stages in a single pass —**compression/resizing** and **watermarking**— with real-time preview, parallel batch processing, and full control over the output folder and metadata.
 
-Todo el procesamiento ocurre localmente: tus fotos nunca salen de tu equipo.
+All processing happens locally: your photos never leave your device.
 
-## Características principales
+## Motivation
 
-### 📦 Compresión y redimensionado
+I'm a photographer and I created PhotoPress because I wanted a tool that worked the way I wish this kind of application worked: simple, fast, private, and without complications or subscriptions. I'm building it with my own photography workflow in mind, and I hope it's useful to other photographers too.
 
-- Ajusta la **calidad JPEG** con vista del tamaño estimado por archivo.
-- Limita el **lado más largo** de las imágenes (nunca amplía imágenes pequeñas).
-- Redimensionado de alta calidad con filtro Lanczos.
-- La compresión se aplica antes de la marca de agua, por lo que los tamaños en píxeles de la marca se refieren a la imagen final.
+## Key features
 
-### 🖋️ Marca de agua
+### 📦 Compression and resizing
 
-- Imágenes de marca en formato **PNG, JPG/JPEG, WebP y BMP**.
-- **Biblioteca de marcas de agua**: guarda tus logos o firmas habituales y reutilízalos con un clic.
-- Opción de convertir **fondo blanco en transparente** (ideal para logos JPG).
-- **Posición**: esquinas, bordes centrados, centro o **mosaico (tiled)**.
-- **Tamaño** relativo al ancho de la foto (porcentaje) o en píxeles fijos.
-- Control de **opacidad** y márgenes proporcionales automáticos.
-- Si solo se activa la marca de agua, el JPEG se guarda con la máxima calidad.
+- Adjust **JPEG quality** with an estimated size preview per file.
+- Limit the **longest side** of images (never upscales small images).
+- High-quality resizing with a Lanczos filter.
+- Compression is applied before the watermark, so watermark pixel sizes refer to the final image.
 
-### 👁️ Previsualización
+### 🖋️ Watermark
 
-- Vista previa del resultado en tiempo real mientras cambias los ajustes.
-- Navegación entre las fotos de la carpeta con tira de miniaturas.
-- Estimación del peso final y del ahorro total antes de exportar.
+- Watermark images in **PNG, JPG/JPEG, WebP, and BMP** format.
+- **Watermark library**: save your usual logos or signatures and reuse them with one click.
+- Option to convert a **white background to transparent** (ideal for JPG logos).
+- **Position**: corners, centered edges, center, or **tiled**.
+- **Size** relative to the photo width (percentage) or in fixed pixels.
+- **Opacity** control and automatic proportional margins.
+- If only the watermark is enabled, the JPEG is saved at maximum quality.
 
-### 📁 Salida configurable
+### 👁️ Preview
 
-- **Subcarpeta de salida** personalizable (siempre dentro de la carpeta de origen).
-- Procesa **subcarpetas de forma recursiva** manteniendo la estructura de directorios.
-- Nombres de archivo: **igual**, sufijo `_wm` o prefijo `wm_`.
-- Gestión de **metadatos**: conservar EXIF e ICC (aplicando y limpiando la orientación), aplicar solo la orientación o ignorar EXIF por completo.
-- Opción de **sobrescribir** o saltar archivos existentes.
-- Ignora automáticamente archivos ocultos y recursos de macOS (`._*`), y nunca vuelve a procesar la carpeta de salida.
+- Real-time preview of the result as you change settings.
+- Navigate between photos in the folder with a thumbnail strip.
+- Estimated final size and total savings before exporting.
 
-### ⚡ Rendimiento y control
+### 📁 Configurable output
 
-- Procesamiento **en paralelo** aprovechando todos los núcleos del procesador.
-- Barra de progreso, archivo actual y posibilidad de **cancelar** en cualquier momento.
-- Informe final con archivos procesados, omitidos, errores detallados, tiempo transcurrido y reducción de tamaño.
-- Los errores por archivo se notifican sin detener el resto del lote.
+- Customizable **output subfolder** (always inside the source folder).
+- Processes **subfolders recursively** while preserving the directory structure.
+- File names: **same**, `_wm` suffix, or `wm_` prefix.
+- **Metadata** handling: keep EXIF and ICC (applying and cleaning orientation), apply orientation only, or ignore EXIF entirely.
+- Option to **overwrite** or skip existing files.
+- Automatically ignores hidden files and macOS resources (`._*`), and never reprocesses the output folder.
 
-### 🖥️ Integración con el escritorio
+### ⚡ Performance and control
 
-- Añade **«Abrir con PhotoPress»** al menú contextual de las carpetas:
-  - **macOS**: crea y registra `PhotoPress.app` en `~/Applications`.
-  - **Windows**: entrada en el registro para carpetas.
-  - **Linux**: script de Nautilus, servicio de KDE y entrada `.desktop`.
-- Abre una carpeta directamente desde la línea de comandos.
-- Recuerda automáticamente la última carpeta, las opciones, la marca de agua seleccionada y el tamaño de la ventana.
+- **Parallel** processing using all CPU cores.
+- Progress bar, current file, and the ability to **cancel** at any time.
+- Final report with processed files, skipped files, detailed errors, elapsed time, and size reduction.
+- Per-file errors are reported without stopping the rest of the batch.
 
-## Formatos admitidos
+### 🖥️ Desktop integration
 
-| Tipo | Formatos |
+- Adds **"Open with PhotoPress"** to the folder context menu:
+  - **macOS**: creates `PhotoPress.app` in `~/Applications` and a Finder Quick Action (`~/Library/Services/Open with PhotoPress.workflow`), visible under right-click → **Quick Actions**.
+  - **Windows**: registry entry for folders (direct right-click).
+  - **Linux**: Nautilus script, KDE service, and `.desktop` entry.
+- Opens a folder directly from the command line.
+- Automatically remembers the last folder, options, selected watermark, and window size.
+
+## Supported formats
+
+| Type | Formats |
 | --- | --- |
-| Entrada (fotos) | JPG, JPEG |
-| Marca de agua | PNG, JPG, JPEG, WebP, BMP |
-| Salida | JPEG |
+| Input (photos) | JPG, JPEG |
+| Watermark | PNG, JPG, JPEG, WebP, BMP |
+| Output | JPEG |
 
-## Requisitos
+## Requirements
 
-- [Rust](https://www.rust-lang.org/) estable (el proyecto usa *edition 2024*).
-- En **Linux**, las bibliotecas necesarias para compilar interfaces gráficas:
+- Stable [Rust](https://www.rust-lang.org/) (the project uses *edition 2024*).
+- On **Linux**, the libraries needed to build graphical interfaces:
 
 ```bash
 sudo apt-get install -y \
@@ -88,9 +92,9 @@ sudo apt-get install -y \
   libxcb-xfixes0-dev pkg-config
 ```
 
-## Instalación y compilación
+## Installation and building
 
-Clona el repositorio y compila en modo release:
+Clone the repository and build in release mode:
 
 ```bash
 git clone https://github.com/gerusadevops/PixelManager.git
@@ -98,73 +102,75 @@ cd PixelManager
 cargo build --release --locked
 ```
 
-El ejecutable quedará en `target/release/PhotoPress` (`PhotoPress.exe` en Windows).
+The executable will be at `target/release/PhotoPress` (`PhotoPress.exe` on Windows).
 
-También puedes ejecutarlo directamente en desarrollo:
+You can also run it directly in development:
 
 ```bash
 cargo run --release
 ```
 
-La integración continua compila automáticamente para **macOS, Windows y Linux** en cada cambio y publica los binarios como artefactos de GitHub Actions.
+Continuous integration automatically builds for **macOS, Windows, and Linux** on every change and publishes the binaries as GitHub Actions artifacts.
 
-## Uso
+## Usage
 
-1. **Elige una carpeta** con fotos JPEG o ábrela desde la línea de comandos:
+1. **Choose a folder** with JPEG photos or open it from the command line:
 
    ```bash
-   PhotoPress /ruta/a/mis/fotos
+   PhotoPress /path/to/my/photos
    ```
 
-2. Activa **Compresión** y/o **Marca de agua** y ajusta las opciones a tu gusto.
-3. Revisa el resultado y el tamaño estimado en la **previsualización**.
-4. Configura la carpeta de salida, el nombre de archivo y el tratamiento de metadatos.
-5. Pulsa **Export Now**. Puedes seguir el progreso y cancelar en cualquier momento; al terminar verás un resumen con el resultado y los posibles errores.
+2. Enable **Compression** and/or **Watermark** and adjust the options to your liking.
+3. Review the result and estimated size in the **preview**.
+4. Configure the output folder, file name, and metadata handling.
+5. Click **Export Now**. You can follow the progress and cancel at any time; when finished, you'll see a summary with the result and any errors.
 
-### Integración con el menú contextual de carpetas
+### Folder context menu integration
 
 ```bash
-# Añadir "Abrir con PhotoPress" al menú contextual de carpetas
+# Add "Open with PhotoPress" to the folder context menu
 PhotoPress --install-context-menu
 
-# Quitarlo de nuevo
+# Remove it again
 PhotoPress --uninstall-context-menu
 ```
 
-## Estructura del proyecto
+On **macOS**, Finder doesn't show "Open with" for folders, so the entry is installed as an Automator Quick Action and appears under **Quick Actions** in the right-click menu (it also works when right-clicking a photo: it opens the folder containing it). If it doesn't show up immediately, restart Finder (Option + right-click its Dock icon → Relaunch) or quit and reopen it. If it's still hidden, enable it in System Settings → Privacy & Security → Extensions → Finder. After rebuilding the app, run `--install-context-menu` again to update the copy of `PhotoPress.app`.
+
+## Project structure
 
 ```text
 ├── src/
-│   ├── main.rs              # Punto de entrada, CLI e integración con el SO
-│   ├── ui/app.rs            # Interfaz gráfica (egui/eframe)
+│   ├── main.rs              # Entry point, CLI, and OS integration
+│   ├── ui/app.rs            # Graphical interface (egui/eframe)
 │   └── core/
-│       ├── encode.rs        # Codificación JPEG y metadatos EXIF/ICC
-│       ├── integration.rs   # Menú contextual por sistema operativo
-│       ├── library.rs       # Biblioteca de marcas de agua
-│       ├── options.rs       # Opciones de procesamiento y validación
-│       ├── process.rs       # Procesamiento por lotes en paralelo
-│       ├── scan.rs          # Descubrimiento de fotos y rutas de salida
-│       ├── settings.rs      # Persistencia de preferencias
-│       ├── thumbs.rs        # Miniaturas
-│       └── watermark.rs     # Composición de marcas de agua
-├── assets/                  # Icono y fuentes (JetBrains Mono, iconos Lucide)
-└── .github/workflows/       # Compilación y pruebas multiplataforma
+│       ├── encode.rs        # JPEG encoding and EXIF/ICC metadata
+│       ├── integration.rs   # OS-specific context menu
+│       ├── library.rs       # Watermark library
+│       ├── options.rs       # Processing options and validation
+│       ├── process.rs       # Parallel batch processing
+│       ├── scan.rs          # Photo discovery and output paths
+│       ├── settings.rs      # Preferences persistence
+│       ├── thumbs.rs        # Thumbnails
+│       └── watermark.rs     # Watermark compositing
+├── assets/                  # Icon and fonts (JetBrains Mono, Lucide icons)
+└── .github/workflows/       # Cross-platform build and tests
 ```
 
-## Desarrollo
+## Development
 
 ```bash
-# Ejecutar las pruebas
+# Run the tests
 cargo test --locked
 
-# Compilar en modo release
+# Build in release mode
 cargo build --release --locked
 ```
 
-La configuración del usuario se guarda en el directorio de configuración del sistema operativo, bajo `PhotoPress` (`settings.json`), y las marcas de agua de la biblioteca en el directorio de datos de la aplicación.
+User settings are stored in the operating system's configuration directory, under `PhotoPress` (`settings.json`), and library watermarks are stored in the application's data directory.
 
-## Tecnología
+## Technology
 
-Construido en **Rust** sobre [egui/eframe](https://github.com/emilk/egui), con [image](https://github.com/image-rs/image) para decodificación y codificación, [Rayon](https://github.com/rayon-rs/rayon) para procesamiento paralelo, [rfd](https://github.com/PolyMeilex/rfd) para los diálogos nativos e [img-parts](https://github.com/forensicmatt/img-parts) para el manejo de metadatos JPEG.
+Built in **Rust** on top of [egui/eframe](https://github.com/emilk/egui), with [image](https://github.com/image-rs/image) for decoding and encoding, [Rayon](https://github.com/rayon-rs/rayon) for parallel processing, [rfd](https://github.com/PolyMeilex/rfd) for native dialogs, and [img-parts](https://github.com/forensicmatt/img-parts) for JPEG metadata handling.
 
-Las fuentes y los iconos incluidos en `assets/fonts` pertenecen a sus respectivos proyectos y conservan sus licencias originales (ver `assets/fonts/OFL.txt` y `assets/fonts/lucide-icons-LICENSE.txt`).
+The fonts and icons included in `assets/fonts` belong to their respective projects and retain their original licenses (see `assets/fonts/OFL.txt` and `assets/fonts/lucide-icons-LICENSE.txt`).

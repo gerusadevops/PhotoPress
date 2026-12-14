@@ -29,11 +29,27 @@ mod platform {
 
     const BUNDLE_NAME: &str = "PhotoPress.app";
     const BUNDLE_ID: &str = "com.photopress.app";
+    const WORKFLOW_NAME: &str = "Open with PhotoPress.workflow";
     const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    const PBS: &str = "/System/Library/CoreServices/pbs";
 
     fn app_path() -> Result<PathBuf> {
         let home = std::env::var_os("HOME").context("HOME is not set")?;
         Ok(PathBuf::from(home).join("Applications").join(BUNDLE_NAME))
+    }
+
+    fn workflow_path() -> Result<PathBuf> {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Services")
+            .join(WORKFLOW_NAME))
+    }
+
+    fn refresh_services() {
+        if std::path::Path::new(PBS).is_file() {
+            let _ = Command::new(PBS).arg("-update").status();
+        }
     }
 
     pub fn install() -> Result<()> {
@@ -66,6 +82,8 @@ mod platform {
         if std::path::Path::new(LSREGISTER).is_file() {
             let _ = Command::new(LSREGISTER).arg("-f").arg(&app).status();
         }
+        write_workflow()?;
+        refresh_services();
         Ok(())
     }
 
@@ -77,13 +95,273 @@ mod platform {
             }
             fs::remove_dir_all(&app).with_context(|| format!("removing {}", app.display()))?;
         }
+        let workflow = workflow_path()?;
+        if workflow.exists() {
+            fs::remove_dir_all(&workflow)
+                .with_context(|| format!("removing {}", workflow.display()))?;
+        }
+        refresh_services();
         Ok(())
     }
 
     pub fn is_installed() -> bool {
-        app_path()
+        let bundle = app_path()
             .map(|app| app.join("Contents").join("Info.plist").is_file())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let workflow = workflow_path()
+            .map(|workflow| workflow.join("Contents").join("document.wflow").is_file())
+            .unwrap_or(false);
+        bundle && workflow
+    }
+
+    // Finder does not offer "Open With" for folders. A Quick Action workflow is
+    // surfaced directly in the folder context menu under "Quick Actions".
+    fn write_workflow() -> Result<()> {
+        let workflow = workflow_path()?;
+        let contents = workflow.join("Contents");
+        fs::create_dir_all(&contents)
+            .with_context(|| format!("creating {}", contents.display()))?;
+
+        let info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.photopress.finder.quickaction</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Open with PhotoPress</string>
+</dict>
+</plist>
+"#;
+        let info_path = contents.join("Info.plist");
+        fs::write(&info_path, info).with_context(|| format!("writing {}", info_path.display()))?;
+
+        let command = "target=\"$1\"\nif [ -d \"$target\" ]; then\n  folder=\"$target\"\nelse\n  folder=\"$(dirname \"$target\")\"\nfi\nopen -na \"$HOME/Applications/PhotoPress.app\" --args \"$folder\"";
+        let workflow_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>AMApplicationBuild</key>
+  <string>534</string>
+  <key>AMApplicationVersion</key>
+  <string>2.10</string>
+  <key>AMDocumentVersion</key>
+  <string>2</string>
+  <key>actions</key>
+  <array>
+    <dict>
+      <key>action</key>
+      <dict>
+        <key>AMAccepts</key>
+        <dict>
+          <key>Container</key>
+          <string>List</string>
+          <key>Optional</key>
+          <true/>
+          <key>Types</key>
+          <array>
+            <string>com.apple.cocoa.string</string>
+          </array>
+        </dict>
+        <key>AMActionVersion</key>
+        <string>2.0.3</string>
+        <key>AMApplication</key>
+        <array>
+          <string>Automator</string>
+        </array>
+        <key>AMParameterProperties</key>
+        <dict>
+          <key>COMMAND_STRING</key>
+          <dict>
+            <key>Value</key>
+            <string>{command}</string>
+            <key>ValueType</key>
+            <string>NSString</string>
+          </dict>
+          <key>CheckedForUserDefaultShell</key>
+          <dict>
+            <key>Value</key>
+            <false/>
+            <key>ValueType</key>
+            <string>Bool</string>
+          </dict>
+          <key>inputMethod</key>
+          <dict>
+            <key>Value</key>
+            <integer>1</integer>
+            <key>ValueType</key>
+            <string>NSNumber</string>
+          </dict>
+          <key>shell</key>
+          <dict>
+            <key>Value</key>
+            <string>/bin/zsh</string>
+            <key>ValueType</key>
+            <string>NSString</string>
+          </dict>
+          <key>source</key>
+          <dict>
+            <key>Value</key>
+            <string></string>
+            <key>ValueType</key>
+            <string>NSString</string>
+          </dict>
+        </dict>
+        <key>ActionBundlePath</key>
+        <string>/System/Library/Automator/Run Shell Script.action</string>
+        <key>ActionName</key>
+        <string>Run Shell Script</string>
+        <key>ActionParameters</key>
+        <dict>
+          <key>COMMAND_STRING</key>
+          <string>{command}</string>
+          <key>CheckedForUserDefaultShell</key>
+          <false/>
+          <key>inputMethod</key>
+          <integer>1</integer>
+          <key>shell</key>
+          <string>/bin/zsh</string>
+          <key>source</key>
+          <string></string>
+        </dict>
+        <key>BundleIdentifier</key>
+        <string>com.apple.RunShellScript</string>
+        <key>CFBundleVersion</key>
+        <string>2.0.3</string>
+        <key>CanShowSelectedItemsWhenRun</key>
+        <false/>
+        <key>CanShowWhenRun</key>
+        <true/>
+        <key>Category</key>
+        <array>
+          <string>AMCategoryUtilities</string>
+        </array>
+        <key>Class Name</key>
+        <string>RunShellScriptAction</string>
+        <key>InputUUID</key>
+        <string>A1175B16-6F0C-4A2F-9C31-8F6D04D2C101</string>
+        <key>Keywords</key>
+        <array>
+          <string>Shell</string>
+          <string>Script</string>
+        </array>
+        <key>OutputUUID</key>
+        <string>B2276C27-7A1D-4B3F-8D42-9A7E15E3D212</string>
+        <key>UUID</key>
+        <string>C3377D38-8B2E-4C4F-AF53-AB8F26F4E323</string>
+        <key>arguments</key>
+        <dict>
+          <key>0</key>
+          <dict>
+            <key>default value</key>
+            <integer>0</integer>
+            <key>name</key>
+            <string>inputMethod</string>
+            <key>required</key>
+            <string>no</string>
+            <key>type</key>
+            <string>number</string>
+            <key>uuid</key>
+            <string>C3377D38-8B2E-4C4F-AF53-AB8F26F4E323</string>
+            <key>variableUUID</key>
+            <string>D4488E49-9C3F-4D5F-B064-BC903705F434</string>
+          </dict>
+          <key>1</key>
+          <dict>
+            <key>default value</key>
+            <string></string>
+            <key>name</key>
+            <string>COMMAND_STRING</string>
+            <key>required</key>
+            <string>no</string>
+            <key>type</key>
+            <string>string</string>
+            <key>uuid</key>
+            <string>C3377D38-8B2E-4C4F-AF53-AB8F26F4E323</string>
+            <key>variableUUID</key>
+            <string>E5599F5A-AD40-4E6F-9175-CD0148160545</string>
+          </dict>
+          <key>2</key>
+          <dict>
+            <key>default value</key>
+            <string>/bin/zsh</string>
+            <key>name</key>
+            <string>shell</string>
+            <key>required</key>
+            <string>no</string>
+            <key>type</key>
+            <string>string</string>
+            <key>uuid</key>
+            <string>C3377D38-8B2E-4C4F-AF53-AB8F26F4E323</string>
+            <key>variableUUID</key>
+            <string>F66AA06B-BE51-4F7F-A286-DE1259271656</string>
+          </dict>
+          <key>3</key>
+          <dict>
+            <key>default value</key>
+            <false/>
+            <key>name</key>
+            <string>CheckedForUserDefaultShell</string>
+            <key>required</key>
+            <string>no</string>
+            <key>type</key>
+            <string>boolean</string>
+            <key>uuid</key>
+            <string>C3377D38-8B2E-4C4F-AF53-AB8F26F4E323</string>
+            <key>variableUUID</key>
+            <string>077BB17C-CF62-4080-B397-EF236A382767</string>
+          </dict>
+          <key>4</key>
+          <dict>
+            <key>default value</key>
+            <string></string>
+            <key>name</key>
+            <string>source</string>
+            <key>required</key>
+            <string>no</string>
+            <key>type</key>
+            <string>string</string>
+            <key>uuid</key>
+            <string>C3377D38-8B2E-4C4F-AF53-AB8F26F4E323</string>
+            <key>variableUUID</key>
+            <string>188CC28D-D073-4191-C4A8-F0347B493878</string>
+          </dict>
+        </dict>
+      </dict>
+      <key>isViewVisible</key>
+      <integer>1</integer>
+    </dict>
+  </array>
+  <key>connectors</key>
+  <dict/>
+  <key>workflowMetaData</key>
+  <dict>
+    <key>serviceApplicationBundleID</key>
+    <string>com.apple.finder</string>
+    <key>serviceApplicationPath</key>
+    <string>/System/Library/CoreServices/Finder.app</string>
+    <key>serviceInputTypeIdentifier</key>
+    <string>com.apple.Automator.fileSystemObject</string>
+    <key>serviceOutputTypeIdentifier</key>
+    <string>com.apple.Automator.nothing</string>
+    <key>serviceProcessesInput</key>
+    <true/>
+    <key>workflowTypeIdentifier</key>
+    <string>com.apple.Automator.QuickAction</string>
+    <key>workflowTypeVersion</key>
+    <string>1.0</string>
+  </dict>
+</dict>
+</plist>
+"#
+        );
+        let doc_path = contents.join("document.wflow");
+        fs::write(&doc_path, workflow_doc)
+            .with_context(|| format!("writing {}", doc_path.display()))?;
+        Ok(())
     }
 
     fn write_info_plist(contents: &std::path::Path, has_icon: bool) -> Result<()> {
