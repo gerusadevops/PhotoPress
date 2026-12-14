@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, TextureHandle};
@@ -13,6 +13,7 @@ use crate::core::options::{
 };
 use crate::core::process::{self, Message, Report};
 use crate::core::scan;
+use crate::core::thumbs;
 use crate::core::watermark;
 
 const MAX_PREVIEW_EDGE: u32 = 1100;
@@ -34,10 +35,15 @@ const ICON_FOLDER: &str = "\u{e0d7}";
 const ICON_COMPRESSION: &str = "\u{e220}";
 const ICON_WATERMARK: &str = "\u{e3bb}";
 const ICON_OUTPUT: &str = "\u{e331}";
-const ICON_PREVIEW: &str = "\u{e0ba}";
+const THUMB_EDGE: u32 = 64;
+const THUMB_DISPLAY: f32 = 32.0;
+const THUMB_GAP: f32 = 4.0;
+const THUMB_STRIP_HEIGHT: f32 = 44.0;
 
-pub struct PhotoProcApp {
+pub struct PhotoPressApp {
     source_dir: Option<PathBuf>,
+    thumbnail_worker: ThumbnailWorker,
+    thumbnails: Thumbnails,
     watermark_path: Option<PathBuf>,
     watermark_source: Option<DynamicImage>,
     watermark_prepared: Option<(bool, Arc<RgbaImage>)>,
@@ -79,6 +85,70 @@ struct PreviewScanKey {
     subfolder: String,
 }
 
+struct ThumbnailWorker {
+    job_tx: Sender<ThumbnailRequest>,
+    result_rx: Receiver<ThumbnailResult>,
+}
+
+struct ThumbnailRequest {
+    generation: u64,
+    index: usize,
+    path: PathBuf,
+}
+
+struct ThumbnailResult {
+    generation: u64,
+    index: usize,
+    image: Result<Vec<u8>, String>,
+}
+
+struct Thumbnails {
+    generation: u64,
+    list_key: Option<PreviewScanKey>,
+    states: Vec<ThumbState>,
+    last_centered: Option<usize>,
+}
+
+impl Thumbnails {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            list_key: None,
+            states: Vec::new(),
+            last_centered: None,
+        }
+    }
+}
+
+enum ThumbState {
+    Pending,
+    Loading,
+    Ready(TextureHandle),
+    Failed,
+}
+
+fn spawn_thumbnail_worker(ctx: egui::Context) -> ThumbnailWorker {
+    let (job_tx, job_rx) = channel::<ThumbnailRequest>();
+    let (result_tx, result_rx) = channel::<ThumbnailResult>();
+    std::thread::spawn(move || {
+        while let Ok(request) = job_rx.recv() {
+            let image = thumbs::generate_square_thumbnail(&request.path, THUMB_EDGE)
+                .map(RgbaImage::into_raw)
+                .map_err(|error| format!("{error:#}"));
+            let result = ThumbnailResult {
+                generation: request.generation,
+                index: request.index,
+                image,
+            };
+            if result_tx.send(result).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    ThumbnailWorker { job_tx, result_rx }
+}
+
 struct Running {
     receiver: Receiver<Message>,
     cancel: Arc<AtomicBool>,
@@ -108,11 +178,13 @@ impl Notice {
     }
 }
 
-impl PhotoProcApp {
+impl PhotoPressApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_appearance(&cc.egui_ctx);
         Self {
             source_dir: None,
+            thumbnail_worker: spawn_thumbnail_worker(cc.egui_ctx.clone()),
+            thumbnails: Thumbnails::new(),
             watermark_path: None,
             watermark_source: None,
             watermark_prepared: None,
@@ -259,6 +331,12 @@ impl PhotoProcApp {
             self.preview = None;
             return;
         }
+        if self.thumbnails.list_key.as_ref() != Some(&list.scan_key) {
+            self.thumbnails.generation = self.thumbnails.generation.wrapping_add(1);
+            self.thumbnails.list_key = Some(list.scan_key.clone());
+            self.thumbnails.states = (0..list.jobs.len()).map(|_| ThumbState::Pending).collect();
+            self.thumbnails.last_centered = None;
+        }
         if list.index >= list.jobs.len() {
             list.index = 0;
         }
@@ -372,6 +450,136 @@ impl PhotoProcApp {
             return None;
         }
         Some((estimated, original_size))
+    }
+
+    fn drain_thumbnails(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.thumbnail_worker.result_rx.try_recv() {
+            if result.generation != self.thumbnails.generation {
+                continue;
+            }
+            let Some(state) = self.thumbnails.states.get_mut(result.index) else {
+                continue;
+            };
+            match result.image {
+                Ok(raw) => {
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [THUMB_EDGE as usize, THUMB_EDGE as usize],
+                        &raw,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("thumb-{}", result.index),
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    *state = ThumbState::Ready(texture);
+                }
+                Err(_) => *state = ThumbState::Failed,
+            }
+        }
+    }
+
+    fn select_preview(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(list) = &mut self.preview_list else {
+            return;
+        };
+        if index >= list.jobs.len() {
+            return;
+        }
+        list.index = index;
+        list.load_failed = false;
+        list.error = None;
+        ctx.request_repaint();
+    }
+
+    fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
+        let ctx = ui.ctx().clone();
+        let mut clicked = None;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("thumbnail-strip")
+            .max_height(THUMB_STRIP_HEIGHT)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = THUMB_GAP;
+                ui.horizontal(|ui| {
+                    let mut current_rect = None;
+                    for index in 0..len {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
+                            egui::Sense::click(),
+                        );
+                        let visible = ui.is_rect_visible(rect);
+                        if visible
+                            && matches!(
+                                self.thumbnails.states.get(index),
+                                Some(ThumbState::Pending)
+                            )
+                            && let Some(path) = self
+                                .preview_list
+                                .as_ref()
+                                .and_then(|list| list.jobs.get(index))
+                        {
+                            if let Some(state) = self.thumbnails.states.get_mut(index) {
+                                *state = ThumbState::Loading;
+                            }
+                            let _ = self.thumbnail_worker.job_tx.send(ThumbnailRequest {
+                                generation: self.thumbnails.generation,
+                                index,
+                                path: path.clone(),
+                            });
+                        }
+
+                        let painter = ui.painter();
+                        let background = Color32::from_rgb(34, 38, 43);
+                        painter.rect_filled(rect, egui::CornerRadius::ZERO, background);
+                        if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
+                        {
+                            painter.image(
+                                texture.id(),
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        let is_current = index == current;
+                        let (stroke_color, stroke_width) = if is_current {
+                            (COLOR_ACCENT, 2.0)
+                        } else if response.hovered() {
+                            (COLOR_LABEL, 1.0)
+                        } else {
+                            (Color32::from_rgb(64, 70, 78), 1.0)
+                        };
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(stroke_width, stroke_color),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        if response.clicked() {
+                            clicked = Some(index);
+                        }
+                        if is_current {
+                            current_rect = Some(rect);
+                        }
+                    }
+
+                    if self.thumbnails.last_centered != Some(current)
+                        && let Some(rect) = current_rect
+                    {
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                        self.thumbnails.last_centered = Some(current);
+                    }
+                });
+            });
+
+        if let Some(index) = clicked {
+            self.select_preview(&ctx, index);
+        }
     }
 
     fn step_preview(&mut self, ctx: &egui::Context, delta: isize) {
@@ -777,59 +985,78 @@ impl PhotoProcApp {
     }
 
     fn preview_section(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
-            let full_width = ui.available_width();
-            let full_height = ui.available_height();
-            ui.set_width(full_width);
-            ui.set_min_height(full_height);
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(20, 22, 25))
+            .show(ui, |ui| {
+                let full_width = ui.available_width();
+                let full_height = ui.available_height();
+                ui.set_width(full_width);
+                ui.set_min_height(full_height);
 
-            let nav = self
-                .preview_list
-                .as_ref()
-                .map(|list| (list.index, list.jobs.len()))
-                .filter(|(_, len)| *len > 0);
+                let nav = self
+                    .preview_list
+                    .as_ref()
+                    .map(|list| (list.index, list.jobs.len()))
+                    .filter(|(_, len)| *len > 0);
 
-            ui.horizontal(|ui| {
-                section_icon_cell(ui, ICON_PREVIEW, true);
-                ui.label(section_title("Preview"));
                 if let Some((index, len)) = nav {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("→").on_hover_text("Next photo").clicked() {
-                            self.step_preview(ui.ctx(), 1);
-                        }
-                        ui.label(format!("{} / {}", index + 1, len));
-                        if ui.button("←").on_hover_text("Previous photo").clicked() {
-                            self.step_preview(ui.ctx(), -1);
-                        }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("→").on_hover_text("Next photo").clicked() {
+                                self.step_preview(ui.ctx(), 1);
+                            }
+                            ui.label(format!("{} / {}", index + 1, len));
+                            if ui.button("←").on_hover_text("Previous photo").clicked() {
+                                self.step_preview(ui.ctx(), -1);
+                            }
+                            let strip_width = ui.available_width();
+                            if strip_width > THUMB_DISPLAY {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(strip_width, THUMB_STRIP_HEIGHT),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        self.thumbnail_strip(ui, index, len);
+                                    },
+                                );
+                            }
+                        });
                     });
                 }
-            });
-            ui.add_space(4.0);
+                ui.add_space(4.0);
 
-            let max_width = ui.available_width();
-            let max_height = (ui.available_height() - 24.0).max(80.0);
-            if let Some(preview) = &self.preview {
-                let texture_size = preview.texture.resolution_vec2();
-                let scale = (max_width / texture_size.x)
-                    .min(max_height / texture_size.y)
-                    .min(1.0);
-                ui.add(egui::Image::new(&preview.texture).fit_to_exact_size(texture_size * scale));
-                ui.label(
-                    RichText::new(format!("{} — preview scaled down", preview.path.display()))
-                        .weak(),
-                );
-            } else if let Some(error) = self
-                .preview_list
-                .as_ref()
-                .and_then(|list| list.error.as_deref())
-            {
-                ui.colored_label(Color32::from_rgb(230, 110, 110), error);
-            } else {
-                ui.label(
-                    RichText::new("Choose a folder and a watermark image to see a preview.").weak(),
-                );
-            }
-        });
+                const PREVIEW_FOOTER_HEIGHT: f32 = 22.0;
+                let max_width = ui.available_width();
+                let max_height = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(80.0);
+                let mut footer: Option<String> = None;
+
+                if let Some(preview) = &self.preview {
+                    let texture_size = preview.texture.resolution_vec2();
+                    let scale = (max_width / texture_size.x)
+                        .min(max_height / texture_size.y)
+                        .min(1.0);
+                    ui.add(
+                        egui::Image::new(&preview.texture).fit_to_exact_size(texture_size * scale),
+                    );
+                    footer = Some(format!("{} — preview scaled down", preview.path.display()));
+                } else if let Some(error) = self
+                    .preview_list
+                    .as_ref()
+                    .and_then(|list| list.error.as_deref())
+                {
+                    ui.colored_label(Color32::from_rgb(230, 110, 110), error);
+                } else {
+                    ui.label(
+                        RichText::new("Choose a folder and a watermark image to see a preview.")
+                            .weak(),
+                    );
+                }
+
+                if let Some(text) = footer {
+                    let spacer = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(0.0);
+                    ui.add_space(spacer);
+                    ui.label(RichText::new(text).weak());
+                }
+            });
     }
 
     fn action_section(&mut self, ui: &mut egui::Ui) {
@@ -970,13 +1197,14 @@ impl PhotoProcApp {
     }
 }
 
-impl eframe::App for PhotoProcApp {
+impl eframe::App for PhotoPressApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_messages();
         self.sync_watermark();
         self.ensure_watermark_texture(&ctx);
         self.update_preview(&ctx);
+        self.drain_thumbnails(&ctx);
 
         egui::Panel::bottom("status-panel")
             .resizable(false)
@@ -986,31 +1214,34 @@ impl eframe::App for PhotoProcApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if let Some(icon) = &self.icon_texture {
-                    ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(36.0, 36.0)));
-                }
-                ui.label(
-                    RichText::new("PhotoProc")
-                        .size(FONT_TITLE)
-                        .strong()
-                        .color(COLOR_TITLE),
-                );
-            });
-            ui.label(
-                RichText::new(
-                    "Watermarks every JPG in a folder and saves the copies into a subfolder.",
-                )
-                .weak(),
-            );
-            ui.add_space(8.0);
-
             ui.columns(2, |columns| {
                 egui::ScrollArea::vertical()
                     .id_salt("settings-scroll")
                     .auto_shrink([false, false])
                     .show(&mut columns[0], |ui| {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if let Some(icon) = &self.icon_texture {
+                                ui.add(
+                                    egui::Image::new(icon)
+                                        .fit_to_exact_size(egui::vec2(36.0, 36.0)),
+                                );
+                            }
+                            ui.label(
+                                RichText::new("PhotoPress")
+                                    .size(FONT_TITLE)
+                                    .strong()
+                                    .color(COLOR_TITLE),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Watermarks every JPG in a folder and saves the copies into a subfolder.",
+                            )
+                            .weak(),
+                        );
+                        ui.add_space(8.0);
+
                         self.source_section(ui);
                         ui.add_space(10.0);
                         self.compression_section(ui);

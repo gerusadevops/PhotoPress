@@ -43,8 +43,8 @@ jobs:
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: PhotoProc-${{ matrix.name }}
+          name: PhotoPress-${{ matrix.name }}
           path: |
-            target/release/PhotoProc
-            target/release/PhotoProc.exe
+            target/release/PhotoPress
+            target/release/PhotoPress.exe
           if-no-files-found: error

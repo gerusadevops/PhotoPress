@@ -11,7 +11,7 @@ fn main() -> eframe::Result {
         .build_global();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("PhotoProc")
+        .with_title("PhotoPress")
         .with_inner_size([980.0, 820.0])
         .with_min_inner_size([820.0, 640.0]);
     if let Some(icon) = ui::app::window_icon() {
@@ -24,8 +24,8 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "PhotoProc",
+        "PhotoPress",
         native_options,
-        Box::new(|cc| Ok(Box::new(ui::app::PhotoProcApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(ui::app::PhotoPressApp::new(cc)))),
     )
 }
