@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +31,8 @@ pub struct Report {
     pub errors: Vec<(PathBuf, String)>,
     pub cancelled: bool,
     pub elapsed: Duration,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
 }
 
 pub enum Message {
@@ -45,7 +47,7 @@ pub enum Message {
 /// Starts the worker thread and streams progress through `sender`.
 pub fn spawn(
     jobs: Vec<Job>,
-    watermark: Arc<RgbaImage>,
+    watermark: Option<Arc<RgbaImage>>,
     options: Options,
     cancel: Arc<AtomicBool>,
     sender: Sender<Message>,
@@ -56,15 +58,27 @@ pub fn spawn(
         let done = AtomicUsize::new(0);
         let processed = AtomicUsize::new(0);
         let skipped = AtomicUsize::new(0);
+        let input_bytes = AtomicU64::new(0);
+        let output_bytes = AtomicU64::new(0);
         let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
         jobs.par_iter().for_each(|job| {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            match process_job(job, &watermark, &options) {
+            match process_job(job, watermark.as_deref(), &options) {
                 Ok(Outcome::Processed) => {
                     processed.fetch_add(1, Ordering::Relaxed);
+                    input_bytes.fetch_add(
+                        fs::metadata(&job.input).map(|meta| meta.len()).unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
+                    output_bytes.fetch_add(
+                        fs::metadata(&job.output)
+                            .map(|meta| meta.len())
+                            .unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
                 }
                 Ok(Outcome::Skipped) => {
                     skipped.fetch_add(1, Ordering::Relaxed);
@@ -99,25 +113,49 @@ pub fn spawn(
             errors,
             cancelled: cancel.load(Ordering::Relaxed),
             elapsed: started.elapsed(),
+            input_bytes: input_bytes.load(Ordering::Relaxed),
+            output_bytes: output_bytes.load(Ordering::Relaxed),
         };
         let _ = sender.send(Message::Finished(report));
     })
 }
 
-fn process_job(job: &Job, watermark: &RgbaImage, options: &Options) -> Result<Outcome> {
+fn process_job(job: &Job, watermark: Option<&RgbaImage>, options: &Options) -> Result<Outcome> {
     if job.output.exists() && !options.overwrite {
         return Ok(Outcome::Skipped);
+    }
+    if !options.has_work() {
+        anyhow::bail!("no stage is enabled");
     }
 
     let bytes = fs::read(&job.input).with_context(|| format!("reading {}", job.input.display()))?;
     let base = decode_upright(&bytes, options.exif_mode)?;
-    let rendered = watermark::render(
-        &base,
-        watermark,
-        options.position,
-        options.watermark_size(),
-        options.opacity_pct,
-    );
+
+    // Compression stage first, so watermark pixel sizes refer to the final image.
+    let base = if options.compression_enabled && options.resize_enabled {
+        let (width, height) = options.resized_dimensions(base.width(), base.height());
+        if (width, height) != (base.width(), base.height()) {
+            base.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+
+    let rendered = if options.watermark_enabled {
+        let watermark =
+            watermark.ok_or_else(|| anyhow::anyhow!("the watermark stage needs an image"))?;
+        watermark::render(
+            &base,
+            watermark,
+            options.position,
+            options.watermark_size(),
+            options.opacity_pct,
+        )
+    } else {
+        base.to_rgba8()
+    };
 
     if let Some(parent) = job.output.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -127,7 +165,7 @@ fn process_job(job: &Job, watermark: &RgbaImage, options: &Options) -> Result<Ou
         &rendered,
         &bytes,
         &job.output,
-        options.jpeg_quality,
+        options.effective_jpeg_quality(),
         options.exif_mode,
     )?;
     Ok(Outcome::Processed)
@@ -211,13 +249,10 @@ mod tests {
         let job = job(dir.path(), "photo.jpg");
         fs::write(&job.input, jpeg_bytes(40, 20, Some(6))).unwrap();
 
-        let options = Options {
-            scale_pct: 10,
-            ..Options::default()
-        };
+        let options = Options::default();
 
         assert_eq!(
-            process_job(&job, &watermark(), &options).unwrap(),
+            process_job(&job, None, &options).unwrap(),
             Outcome::Processed
         );
 
@@ -232,7 +267,7 @@ mod tests {
         fs::write(&job.input, jpeg_bytes(40, 20, Some(6))).unwrap();
 
         let options = Options::default();
-        process_job(&job, &watermark(), &options).unwrap();
+        process_job(&job, None, &options).unwrap();
 
         let bytes = fs::read(&job.output).unwrap();
         let jpeg = img_parts::jpeg::Jpeg::from_bytes(bytes::Bytes::from(bytes)).unwrap();
@@ -253,7 +288,7 @@ mod tests {
             exif_mode: ExifMode::Ignore,
             ..Options::default()
         };
-        process_job(&job, &watermark(), &options).unwrap();
+        process_job(&job, None, &options).unwrap();
 
         let output = image::open(&job.output).unwrap();
         assert_eq!((output.width(), output.height()), (40, 20));
@@ -271,10 +306,95 @@ mod tests {
             overwrite: false,
             ..Options::default()
         };
-        assert_eq!(
-            process_job(&job, &watermark(), &options).unwrap(),
-            Outcome::Skipped
-        );
+        assert_eq!(process_job(&job, None, &options).unwrap(), Outcome::Skipped);
         assert_eq!(fs::read(&job.output).unwrap(), b"already here");
+    }
+
+    #[test]
+    fn compression_stage_resizes_and_skips_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        fs::write(&job.input, jpeg_bytes(400, 200, None)).unwrap();
+
+        let options = Options {
+            compression_enabled: true,
+            resize_enabled: true,
+            max_side_px: 100,
+            watermark_enabled: false,
+            ..Options::default()
+        };
+        assert_eq!(
+            process_job(&job, None, &options).unwrap(),
+            Outcome::Processed
+        );
+
+        let output = image::open(&job.output).unwrap();
+        assert_eq!((output.width(), output.height()), (100, 50));
+    }
+
+    #[test]
+    fn watermark_stage_draws_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        fs::write(&job.input, jpeg_bytes(100, 100, None)).unwrap();
+
+        let options = Options {
+            compression_enabled: false,
+            watermark_enabled: true,
+            scale_pct: 20,
+            ..Options::default()
+        };
+        assert_eq!(
+            process_job(&job, Some(&watermark()), &options).unwrap(),
+            Outcome::Processed
+        );
+
+        let output = image::open(&job.output).unwrap().to_rgba8();
+        // 20px watermark at bottom-right with an 8px margin: (72..=91, 72..=91).
+        let pixel = output.get_pixel(82, 82);
+        assert!(pixel[0] < 60 && pixel[1] < 60 && pixel[2] > 200);
+    }
+
+    #[test]
+    fn watermark_stage_requires_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        fs::write(&job.input, jpeg_bytes(40, 20, None)).unwrap();
+
+        let options = Options {
+            compression_enabled: false,
+            watermark_enabled: true,
+            ..Options::default()
+        };
+        assert!(process_job(&job, None, &options).is_err());
+    }
+
+    #[test]
+    fn report_includes_input_and_output_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        fs::write(&job.input, jpeg_bytes(40, 30, None)).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        spawn(
+            vec![job.clone()],
+            None,
+            Options::default(),
+            Arc::new(AtomicBool::new(false)),
+            sender,
+        );
+        let report = loop {
+            match receiver.recv().unwrap() {
+                Message::Progress { .. } => continue,
+                Message::Finished(report) => break report,
+            }
+        };
+
+        assert_eq!(report.processed, 1);
+        assert_eq!(report.input_bytes, fs::metadata(&job.input).unwrap().len());
+        assert_eq!(
+            report.output_bytes,
+            fs::metadata(&job.output).unwrap().len()
+        );
     }
 }

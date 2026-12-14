@@ -7,6 +7,7 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, RichText, TextureHandle};
 use image::{DynamicImage, RgbaImage};
 
+use crate::core::encode;
 use crate::core::options::{
     ExifMode, Naming, Options, Position, SizeMode, WatermarkSize, validate_subfolder,
 };
@@ -16,14 +17,34 @@ use crate::core::watermark;
 
 const MAX_PREVIEW_EDGE: u32 = 1100;
 
-pub struct PixelManagerApp {
+// Typography scale and text palette (hierarchy: title > section > value > label > hint).
+const FONT_TITLE: f32 = 18.0;
+const FONT_SECTION: f32 = 14.0;
+const FONT_BODY: f32 = 12.0;
+const COLOR_ACCENT: Color32 = Color32::from_rgb(240, 170, 60);
+const COLOR_ON_ACCENT: Color32 = Color32::from_rgb(24, 26, 29);
+const COLOR_TITLE: Color32 = COLOR_ACCENT;
+const COLOR_SECTION: Color32 = Color32::from_rgb(232, 237, 242);
+const COLOR_LABEL: Color32 = Color32::from_rgb(148, 157, 168);
+const COLOR_MUTED: Color32 = Color32::from_rgb(118, 127, 139);
+const FONT_SECTION_ICON: f32 = 16.0;
+const SECTION_ICON_COLUMN: f32 = 20.0;
+const SECTION_HEADER_HEIGHT: f32 = 20.0;
+const ICON_FOLDER: &str = "\u{e0d7}";
+const ICON_COMPRESSION: &str = "\u{e220}";
+const ICON_WATERMARK: &str = "\u{e3bb}";
+const ICON_OUTPUT: &str = "\u{e331}";
+const ICON_PREVIEW: &str = "\u{e0ba}";
+
+pub struct PhotoProcApp {
     source_dir: Option<PathBuf>,
     watermark_path: Option<PathBuf>,
     watermark_source: Option<DynamicImage>,
     watermark_prepared: Option<(bool, Arc<RgbaImage>)>,
     watermark_texture: Option<TextureHandle>,
+    icon_texture: Option<TextureHandle>,
     options: Options,
-    found_count: Option<Result<usize, String>>,
+    folder_stats: Option<Result<FolderStats, String>>,
     preview: Option<Preview>,
     preview_list: Option<PreviewList>,
     running: Option<Running>,
@@ -35,8 +56,11 @@ struct Preview {
     path: PathBuf,
     base: DynamicImage,
     original_width: u32,
+    original_height: u32,
     base_exif_mode: ExifMode,
     options: Options,
+    watermark_path: Option<PathBuf>,
+    estimated_bytes: Option<u64>,
     texture: TextureHandle,
 }
 
@@ -53,12 +77,12 @@ struct PreviewScanKey {
     source: PathBuf,
     recursive: bool,
     subfolder: String,
-    watermark: PathBuf,
 }
 
 struct Running {
     receiver: Receiver<Message>,
     cancel: Arc<AtomicBool>,
+    output_dir: PathBuf,
     done: usize,
     total: usize,
     current: String,
@@ -67,6 +91,12 @@ struct Running {
 struct Notice {
     text: String,
     is_error: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FolderStats {
+    files: usize,
+    total_bytes: u64,
 }
 
 impl Notice {
@@ -78,17 +108,18 @@ impl Notice {
     }
 }
 
-impl PixelManagerApp {
+impl PhotoProcApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        configure_appearance(&cc.egui_ctx);
         Self {
             source_dir: None,
             watermark_path: None,
             watermark_source: None,
             watermark_prepared: None,
             watermark_texture: None,
+            icon_texture: load_icon_texture(&cc.egui_ctx),
             options: Options::default(),
-            found_count: None,
+            folder_stats: None,
             preview: None,
             preview_list: None,
             running: None,
@@ -99,7 +130,7 @@ impl PixelManagerApp {
 
     fn drain_messages(&mut self) {
         let mut finished = None;
-        {
+        let output_dir = {
             let Some(running) = &mut self.running else {
                 return;
             };
@@ -122,10 +153,20 @@ impl PixelManagerApp {
                     Err(TryRecvError::Disconnected) => break,
                 }
             }
-        }
+            self.running
+                .as_ref()
+                .map(|running| running.output_dir.clone())
+        };
         if let Some(report) = finished {
+            let should_open = !report.cancelled && report.processed > 0;
             self.report = Some(report);
             self.running = None;
+            if should_open
+                && let Some(dir) = output_dir
+                && dir.is_dir()
+            {
+                open_folder(&dir);
+            }
         }
     }
 
@@ -157,19 +198,7 @@ impl PixelManagerApp {
             self.preview_list = None;
             return;
         }
-
-        let Some(watermark) = self
-            .watermark_prepared
-            .as_ref()
-            .map(|(_, watermark)| Arc::clone(watermark))
-        else {
-            self.preview = None;
-            self.preview_list = None;
-            return;
-        };
-        let (Some(source_dir), Some(watermark_path)) =
-            (self.source_dir.clone(), self.watermark_path.clone())
-        else {
+        let Some(source_dir) = self.source_dir.clone() else {
             self.preview = None;
             self.preview_list = None;
             return;
@@ -179,7 +208,6 @@ impl PixelManagerApp {
             source: source_dir,
             recursive: self.options.recursive,
             subfolder: self.options.subfolder.trim().to_string(),
-            watermark: watermark_path,
         };
 
         let scan_key_matches = self
@@ -201,7 +229,6 @@ impl PixelManagerApp {
                     return;
                 }
             };
-            // Keep showing the same photo when only the watermark changed.
             let index = self
                 .preview
                 .as_ref()
@@ -216,6 +243,12 @@ impl PixelManagerApp {
                 load_failed: false,
             });
         }
+
+        let active_watermark = self.active_watermark();
+        let watermark_image = active_watermark
+            .as_ref()
+            .map(|(image, _)| Arc::clone(image));
+        let watermark_path = active_watermark.map(|(_, path)| path);
 
         let Some(list) = self.preview_list.as_mut() else {
             return;
@@ -236,27 +269,29 @@ impl PixelManagerApp {
         });
 
         if !needs_reload {
-            let base_width = self
-                .preview
-                .as_ref()
-                .map_or(1, |preview| preview.base.width());
-            let original_width = self
-                .preview
-                .as_ref()
-                .map_or(1, |preview| preview.original_width);
-            let size = preview_watermark_size(&self.options, base_width, original_width);
-            if let Some(preview) = self.preview.as_mut()
-                && preview.options != self.options
-            {
-                let rendered = watermark::render(
+            let render_changed = self.preview.as_ref().is_some_and(|preview| {
+                preview.options != self.options || preview.watermark_path != watermark_path
+            });
+            if render_changed {
+                let Some(preview) = self.preview.as_mut() else {
+                    return;
+                };
+                let rendered = compose_preview(
                     &preview.base,
-                    &watermark,
-                    self.options.position,
-                    size,
-                    self.options.opacity_pct,
+                    watermark_image.as_deref(),
+                    &self.options,
+                    preview.original_width,
+                    preview.original_height,
+                );
+                preview.estimated_bytes = estimate_jpeg_size(
+                    &rendered,
+                    &self.options,
+                    preview.original_width,
+                    preview.original_height,
                 );
                 preview.texture = texture_from_rgba(ctx, "preview", &rendered);
                 preview.options = self.options.clone();
+                preview.watermark_path = watermark_path;
             }
             return;
         }
@@ -273,14 +308,19 @@ impl PixelManagerApp {
             let index = (start + offset) % len;
             let path = list.jobs[index].clone();
             match load_preview_base(&path, self.options.exif_mode) {
-                Ok((base, original_width)) => {
-                    let size = preview_watermark_size(&self.options, base.width(), original_width);
-                    let rendered = watermark::render(
+                Ok((base, original_width, original_height)) => {
+                    let rendered = compose_preview(
                         &base,
-                        &watermark,
-                        self.options.position,
-                        size,
-                        self.options.opacity_pct,
+                        watermark_image.as_deref(),
+                        &self.options,
+                        original_width,
+                        original_height,
+                    );
+                    let estimated_bytes = estimate_jpeg_size(
+                        &rendered,
+                        &self.options,
+                        original_width,
+                        original_height,
                     );
                     let texture = texture_from_rgba(ctx, "preview", &rendered);
                     list.index = index;
@@ -290,8 +330,11 @@ impl PixelManagerApp {
                         path,
                         base,
                         original_width,
+                        original_height,
                         base_exif_mode: self.options.exif_mode,
                         options: self.options.clone(),
+                        watermark_path,
+                        estimated_bytes,
                         texture,
                     });
                     return;
@@ -305,6 +348,30 @@ impl PixelManagerApp {
         list.error = last_error;
         list.load_failed = true;
         self.preview = None;
+    }
+
+    fn active_watermark(&self) -> Option<(Arc<RgbaImage>, PathBuf)> {
+        if !self.options.watermark_enabled {
+            return None;
+        }
+        let (_, prepared) = self.watermark_prepared.as_ref()?;
+        let path = self.watermark_path.clone()?;
+        Some((Arc::clone(prepared), path))
+    }
+
+    /// Estimated output size of the previewed photo and its original size on
+    /// disk, used to extrapolate the folder total before processing.
+    fn preview_estimate(&self) -> Option<(u64, u64)> {
+        if !self.options.compression_enabled {
+            return None;
+        }
+        let preview = self.preview.as_ref()?;
+        let estimated = preview.estimated_bytes?;
+        let original_size = std::fs::metadata(&preview.path).ok()?.len();
+        if estimated == 0 || original_size == 0 {
+            return None;
+        }
+        Some((estimated, original_size))
     }
 
     fn step_preview(&mut self, ctx: &egui::Context, delta: isize) {
@@ -321,12 +388,15 @@ impl PixelManagerApp {
     }
 
     fn refresh_count(&mut self) {
-        self.found_count = match &self.source_dir {
+        self.folder_stats = match &self.source_dir {
             None => None,
             Some(dir) => match validate_subfolder(&self.options.subfolder) {
                 Err(error) => Some(Err(error)),
                 Ok(()) => match scan::collect_jobs(dir, &self.options) {
-                    Ok(jobs) => Some(Ok(jobs.len())),
+                    Ok(jobs) => Some(Ok(FolderStats {
+                        files: jobs.len(),
+                        total_bytes: scan::total_bytes(&jobs),
+                    })),
                     Err(error) => Some(Err(format!("Cannot read the folder: {error}"))),
                 },
             },
@@ -335,8 +405,9 @@ impl PixelManagerApp {
 
     fn can_process(&self) -> bool {
         self.source_dir.is_some()
-            && self.watermark_prepared.is_some()
+            && self.options.has_work()
             && validate_subfolder(&self.options.subfolder).is_ok()
+            && (!self.options.watermark_enabled || self.active_watermark().is_some())
     }
 
     fn start_processing(&mut self) -> Result<(), String> {
@@ -345,11 +416,18 @@ impl PixelManagerApp {
             .clone()
             .ok_or("Choose a source folder first.")?;
         validate_subfolder(&self.options.subfolder)?;
-        let watermark = self
-            .watermark_prepared
-            .as_ref()
-            .map(|(_, watermark)| Arc::clone(watermark))
-            .ok_or("Choose a watermark image first.")?;
+        if !self.options.has_work() {
+            return Err("Enable at least one stage: Compression or Watermark.".to_string());
+        }
+        let watermark = if self.options.watermark_enabled {
+            Some(
+                self.active_watermark()
+                    .map(|(watermark, _)| watermark)
+                    .ok_or("Choose a watermark image first.")?,
+            )
+        } else {
+            None
+        };
 
         let jobs = scan::collect_jobs(&source, &self.options)
             .map_err(|error| format!("Cannot read the folder: {error}"))?;
@@ -358,6 +436,7 @@ impl PixelManagerApp {
         }
 
         let total = jobs.len();
+        let output_dir = source.join(self.options.subfolder.trim());
         let (sender, receiver) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         process::spawn(
@@ -371,6 +450,7 @@ impl PixelManagerApp {
         self.running = Some(Running {
             receiver,
             cancel,
+            output_dir,
             done: 0,
             total,
             current: String::new(),
@@ -409,7 +489,6 @@ impl PixelManagerApp {
                 self.watermark_source = Some(image);
                 self.watermark_prepared = None;
                 self.watermark_texture = None;
-                self.preview_list = None;
                 self.notice = None;
                 self.sync_watermark();
             }
@@ -429,7 +508,11 @@ impl PixelManagerApp {
 
     fn source_section(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
-            ui.label(RichText::new("1. Source folder").strong());
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                section_icon_cell(ui, ICON_FOLDER, true);
+                ui.label(section_title("Source folder"));
+            });
             ui.horizontal(|ui| {
                 if ui.button("Choose folder…").clicked() {
                     self.choose_folder();
@@ -439,16 +522,20 @@ impl PixelManagerApp {
                         ui.label(dir.display().to_string());
                     }
                     None => {
-                        ui.label(RichText::new("No folder selected").weak());
+                        ui.label(muted("No folder selected"));
                     }
                 }
             });
-            match &self.found_count {
-                Some(Ok(0)) => {
+            match &self.folder_stats {
+                Some(Ok(stats)) if stats.files == 0 => {
                     ui.colored_label(Color32::from_rgb(230, 190, 90), "No JPG files found.");
                 }
-                Some(Ok(count)) => {
-                    ui.label(format!("{count} JPG file(s) found."));
+                Some(Ok(stats)) => {
+                    ui.label(format!(
+                        "{} JPG file(s) found — {}",
+                        stats.files,
+                        format_bytes(stats.total_bytes)
+                    ));
                 }
                 Some(Err(error)) => {
                     ui.colored_label(Color32::from_rgb(230, 110, 110), error);
@@ -458,9 +545,76 @@ impl PixelManagerApp {
         });
     }
 
+    fn compression_section(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                section_icon_cell(ui, ICON_COMPRESSION, self.options.compression_enabled);
+                ui.checkbox(
+                    &mut self.options.compression_enabled,
+                    section_title("Compression"),
+                );
+            });
+            if !self.options.compression_enabled {
+                return;
+            }
+            ui.add_space(4.0);
+            egui::Grid::new("compression-grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(option_label("JPEG quality"));
+                    ui.add(egui::Slider::new(&mut self.options.jpeg_quality, 1..=100));
+                    ui.end_row();
+
+                    ui.label(option_label("Estimated size"));
+                    match self
+                        .preview
+                        .as_ref()
+                        .and_then(|preview| preview.estimated_bytes)
+                    {
+                        Some(bytes) => {
+                            ui.label(format!("≈ {}", format_bytes(bytes)))
+                                .on_hover_text(
+                                    "Approximate output JPEG size based on the selected photo.",
+                                );
+                        }
+                        None => {
+                            ui.label(RichText::new("—").weak());
+                        }
+                    }
+                    ui.end_row();
+
+                    ui.label(option_label("Resize"));
+                    ui.checkbox(&mut self.options.resize_enabled, "Limit longest side");
+                    ui.end_row();
+
+                    if self.options.resize_enabled {
+                        ui.label(option_label("Max side"));
+                        ui.add(
+                            egui::Slider::new(&mut self.options.max_side_px, 256..=8192)
+                                .suffix(" px"),
+                        );
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
     fn watermark_section(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
-            ui.label(RichText::new("2. Watermark image").strong());
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                section_icon_cell(ui, ICON_WATERMARK, self.options.watermark_enabled);
+                ui.checkbox(
+                    &mut self.options.watermark_enabled,
+                    section_title("Watermark"),
+                );
+            });
+            if !self.options.watermark_enabled {
+                return;
+            }
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.button("Choose image…").clicked() {
                     self.choose_watermark();
@@ -474,26 +628,19 @@ impl PixelManagerApp {
                         );
                     }
                     None => {
-                        ui.label(RichText::new("No watermark selected").weak());
+                        ui.label(muted("No watermark selected"));
                     }
                 }
             });
             if let Some(texture) = &self.watermark_texture {
                 ui.add(egui::Image::new(texture).max_height(56.0));
             }
-        });
-    }
-
-    fn options_section(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
-            ui.label(RichText::new("3. Options").strong());
-            let mut rescan = false;
-
-            egui::Grid::new("options-grid")
+            ui.add_space(4.0);
+            egui::Grid::new("watermark-grid")
                 .num_columns(2)
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Position");
+                    ui.label(option_label("Position"));
                     egui::ComboBox::from_id_salt("position")
                         .selected_text(self.options.position.label())
                         .show_ui(ui, |ui| {
@@ -507,7 +654,7 @@ impl PixelManagerApp {
                         });
                     ui.end_row();
 
-                    ui.label("Size mode");
+                    ui.label(option_label("Size mode"));
                     egui::ComboBox::from_id_salt("size-mode")
                         .selected_text(self.options.size_mode.label())
                         .show_ui(ui, |ui| {
@@ -521,7 +668,7 @@ impl PixelManagerApp {
                         });
                     ui.end_row();
 
-                    ui.label("Size");
+                    ui.label(option_label("Size"));
                     match self.options.size_mode {
                         SizeMode::Percent => {
                             ui.add(
@@ -538,18 +685,34 @@ impl PixelManagerApp {
                     }
                     ui.end_row();
 
-                    ui.label("Opacity");
+                    ui.label(option_label("Opacity"));
                     ui.add(egui::Slider::new(&mut self.options.opacity_pct, 0..=100).suffix(" %"));
                     ui.end_row();
 
-                    ui.label("White background");
+                    ui.label(option_label("White background"));
                     ui.checkbox(
                         &mut self.options.white_to_transparent,
                         "Make white transparent",
                     );
                     ui.end_row();
+                });
+        });
+    }
 
-                    ui.label("Output subfolder");
+    fn output_section(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                section_icon_cell(ui, ICON_OUTPUT, true);
+                ui.label(section_title("Output"));
+            });
+            let mut rescan = false;
+
+            egui::Grid::new("output-grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(option_label("Output subfolder"));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.options.subfolder)
@@ -561,7 +724,7 @@ impl PixelManagerApp {
                     }
                     ui.end_row();
 
-                    ui.label("File names");
+                    ui.label(option_label("File names"));
                     egui::ComboBox::from_id_salt("naming")
                         .selected_text(self.options.naming.label())
                         .show_ui(ui, |ui| {
@@ -575,7 +738,7 @@ impl PixelManagerApp {
                         });
                     ui.end_row();
 
-                    ui.label("Subfolders");
+                    ui.label(option_label("Subfolders"));
                     if ui
                         .checkbox(&mut self.options.recursive, "Include subfolders")
                         .changed()
@@ -584,11 +747,7 @@ impl PixelManagerApp {
                     }
                     ui.end_row();
 
-                    ui.label("JPEG quality");
-                    ui.add(egui::Slider::new(&mut self.options.jpeg_quality, 1..=100));
-                    ui.end_row();
-
-                    ui.label("Metadata");
+                    ui.label(option_label("Metadata"));
                     egui::ComboBox::from_id_salt("exif")
                         .selected_text(self.options.exif_mode.label())
                         .show_ui(ui, |ui| {
@@ -602,7 +761,7 @@ impl PixelManagerApp {
                         });
                     ui.end_row();
 
-                    ui.label("Existing files");
+                    ui.label(option_label("Existing files"));
                     ui.checkbox(&mut self.options.overwrite, "Overwrite");
                     ui.end_row();
                 });
@@ -631,7 +790,8 @@ impl PixelManagerApp {
                 .filter(|(_, len)| *len > 0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Preview").strong());
+                section_icon_cell(ui, ICON_PREVIEW, true);
+                ui.label(section_title("Preview"));
                 if let Some((index, len)) = nav {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("→").on_hover_text("Next photo").clicked() {
@@ -676,13 +836,56 @@ impl PixelManagerApp {
         let can_process = self.can_process();
         let running = self.running.is_some();
 
+        let stats_text = self
+            .folder_stats
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .filter(|stats| stats.files > 0)
+            .map(|stats| {
+                if let Some(report) = &self.report
+                    && report.processed > 0
+                {
+                    let mut text = format!(
+                        "{} files · {} → {}",
+                        report.processed,
+                        format_bytes(report.input_bytes),
+                        format_bytes(report.output_bytes)
+                    );
+                    if report.input_bytes > 0 {
+                        text.push_str(&percent_change(report.output_bytes, report.input_bytes));
+                    }
+                    text
+                } else {
+                    let mut text = format!(
+                        "{} files · {}",
+                        stats.files,
+                        format_bytes(stats.total_bytes)
+                    );
+                    if let Some((estimated, original_size)) = self.preview_estimate() {
+                        let estimated_total =
+                            estimate_folder_output(stats.total_bytes, original_size, estimated);
+                        text.push_str(&format!(" → ≈ {} estimated", format_bytes(estimated_total)));
+                        text.push_str(&percent_change(estimated_total, stats.total_bytes));
+                    }
+                    text
+                }
+            });
+
+        let ready = can_process && !running;
+
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    can_process && !running,
-                    egui::Button::new(RichText::new("Apply watermark").strong()),
+            let button = if ready {
+                egui::Button::new(
+                    RichText::new("Export Now")
+                        .size(FONT_BODY)
+                        .strong()
+                        .color(COLOR_ON_ACCENT),
                 )
-                .clicked()
+                .fill(COLOR_ACCENT)
+            } else {
+                egui::Button::new(RichText::new("Export Now").size(FONT_BODY).strong())
+            };
+            if ui.add_enabled(ready, button).clicked()
                 && let Err(error) = self.start_processing()
             {
                 self.notice = Some(Notice::error(error));
@@ -692,6 +895,10 @@ impl PixelManagerApp {
                 && let Some(job) = &self.running
             {
                 job.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(text) = stats_text {
+                ui.separator();
+                ui.label(text);
             }
         });
 
@@ -763,7 +970,7 @@ impl PixelManagerApp {
     }
 }
 
-impl eframe::App for PixelManagerApp {
+impl eframe::App for PhotoProcApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_messages();
@@ -780,7 +987,17 @@ impl eframe::App for PixelManagerApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(4.0);
-            ui.heading("PixelManager");
+            ui.horizontal(|ui| {
+                if let Some(icon) = &self.icon_texture {
+                    ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(36.0, 36.0)));
+                }
+                ui.label(
+                    RichText::new("PhotoProc")
+                        .size(FONT_TITLE)
+                        .strong()
+                        .color(COLOR_TITLE),
+                );
+            });
             ui.label(
                 RichText::new(
                     "Watermarks every JPG in a folder and saves the copies into a subfolder.",
@@ -796,9 +1013,11 @@ impl eframe::App for PixelManagerApp {
                     .show(&mut columns[0], |ui| {
                         self.source_section(ui);
                         ui.add_space(10.0);
+                        self.compression_section(ui);
+                        ui.add_space(10.0);
                         self.watermark_section(ui);
                         ui.add_space(10.0);
-                        self.options_section(ui);
+                        self.output_section(ui);
                         ui.add_space(8.0);
                     });
 
@@ -815,37 +1034,336 @@ impl eframe::App for PixelManagerApp {
 fn load_preview_base(
     path: &std::path::Path,
     exif_mode: ExifMode,
-) -> Result<(DynamicImage, u32), String> {
+) -> Result<(DynamicImage, u32, u32), String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let image = process::decode_upright(&bytes, exif_mode).map_err(|error| format!("{error:#}"))?;
     let original_width = image.width();
+    let original_height = image.height();
     let (width, height) = (image.width(), image.height());
     let longest_edge = width.max(height);
     if longest_edge <= MAX_PREVIEW_EDGE {
-        return Ok((image, original_width));
+        return Ok((image, original_width, original_height));
     }
     let scale = f64::from(MAX_PREVIEW_EDGE) / f64::from(longest_edge);
     let new_width = (f64::from(width) * scale).round().max(1.0) as u32;
     let new_height = (f64::from(height) * scale).round().max(1.0) as u32;
     let resized = image.resize_exact(new_width, new_height, image::imageops::FilterType::Triangle);
-    Ok((resized, original_width))
+    Ok((resized, original_width, original_height))
 }
 
-/// Fixed-pixel sizes must shrink with the downscaled preview so the result
-/// looks the same as the final full-resolution output.
+/// Renders the preview image for the currently enabled stages.
+fn compose_preview(
+    base: &DynamicImage,
+    watermark_image: Option<&RgbaImage>,
+    options: &Options,
+    original_width: u32,
+    original_height: u32,
+) -> RgbaImage {
+    let Some(watermark_image) = watermark_image.filter(|_| options.watermark_enabled) else {
+        return base.to_rgba8();
+    };
+    let size = preview_watermark_size(options, base.width(), original_width, original_height);
+    watermark::render(
+        base,
+        watermark_image,
+        options.position,
+        size,
+        options.opacity_pct,
+    )
+}
+
+/// Fixed-pixel sizes must shrink with the downscaled preview, relative to the
+/// final (possibly resized) output, so the preview matches the real result.
 fn preview_watermark_size(
     options: &Options,
     preview_width: u32,
     original_width: u32,
+    original_height: u32,
 ) -> WatermarkSize {
     match options.watermark_size() {
         WatermarkSize::Percent(pct) => WatermarkSize::Percent(pct),
         WatermarkSize::Pixels(px) => {
-            let ratio = f64::from(preview_width) / f64::from(original_width.max(1));
+            let (final_width, _) = options.resized_dimensions(original_width, original_height);
+            let ratio = f64::from(preview_width) / f64::from(final_width.max(1));
             let scaled = (f64::from(px) * ratio).round().max(1.0) as u32;
             WatermarkSize::Pixels(scaled)
         }
     }
+}
+
+fn estimate_jpeg_size(
+    rendered: &RgbaImage,
+    options: &Options,
+    original_width: u32,
+    original_height: u32,
+) -> Option<u64> {
+    if !options.compression_enabled {
+        return None;
+    }
+    // Encode a small sample for speed and scale the result to the final
+    // resolution; JPEG size grows roughly with the pixel count.
+    const SAMPLE_EDGE: u32 = 400;
+    let longest = rendered.width().max(rendered.height());
+    let sample = if longest > SAMPLE_EDGE {
+        let scale = f64::from(SAMPLE_EDGE) / f64::from(longest);
+        let width = (f64::from(rendered.width()) * scale).round().max(1.0) as u32;
+        let height = (f64::from(rendered.height()) * scale).round().max(1.0) as u32;
+        image::imageops::resize(
+            rendered,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        rendered.clone()
+    };
+
+    let encoded = encode::encode_jpeg(&sample, options.effective_jpeg_quality()).ok()?;
+    let (final_width, final_height) = options.resized_dimensions(original_width, original_height);
+    let sample_pixels = u64::from(sample.width()) * u64::from(sample.height());
+    let final_pixels = u64::from(final_width) * u64::from(final_height);
+    Some(encoded.len() as u64 * final_pixels / sample_pixels.max(1))
+}
+
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
+/// RGBA icon for the OS window/dock, decoded from the embedded PNG.
+pub fn window_icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let resized = image
+        .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    Some(egui::IconData {
+        rgba: resized.into_raw(),
+        width: 256,
+        height: 256,
+    })
+}
+
+/// Sets the application icon for the running OS where winit's window icon is
+/// not applicable (macOS uses the dock icon instead).
+pub fn install_platform_icon() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::AnyThread;
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSImage};
+        use objc2_foundation::NSData;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let data = NSData::with_bytes(APP_ICON_PNG);
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: called on the main thread with a valid NSImage.
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
+    }
+}
+
+fn load_icon_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let image = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let rgba = image.thumbnail(64, 64).to_rgba8();
+    Some(texture_from_rgba(ctx, "app-icon", &rgba))
+}
+
+/// Fixed-width cell so every section icon sits on the same vertical line.
+fn section_icon_cell(ui: &mut egui::Ui, glyph: &str, active: bool) {
+    ui.add_sized(
+        [SECTION_ICON_COLUMN, SECTION_HEADER_HEIGHT],
+        egui::Label::new(section_icon(glyph, active)),
+    );
+}
+
+fn section_icon(glyph: &str, active: bool) -> RichText {
+    RichText::new(glyph)
+        .font(egui::FontId::new(
+            FONT_SECTION_ICON,
+            egui::FontFamily::Name("icons".into()),
+        ))
+        .color(if active { COLOR_ACCENT } else { COLOR_MUTED })
+}
+
+fn section_title(text: &str) -> RichText {
+    RichText::new(text)
+        .size(FONT_SECTION)
+        .strong()
+        .color(COLOR_SECTION)
+}
+
+fn option_label(text: &str) -> RichText {
+    RichText::new(text).size(FONT_BODY).color(COLOR_LABEL)
+}
+
+fn muted(text: &str) -> RichText {
+    RichText::new(text).size(FONT_BODY).color(COLOR_MUTED)
+}
+
+fn configure_appearance(ctx: &egui::Context) {
+    configure_fonts(ctx);
+    ctx.set_theme(egui::ThemePreference::Dark);
+
+    ctx.all_styles_mut(|style| {
+        style.spacing.button_padding = egui::vec2(14.0, 7.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.text_styles = [
+            (
+                egui::TextStyle::Heading,
+                egui::FontId::new(FONT_TITLE, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Body,
+                egui::FontId::new(FONT_BODY, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Button,
+                egui::FontId::new(FONT_BODY, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Small,
+                egui::FontId::new(10.0, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Monospace,
+                egui::FontId::new(FONT_BODY, egui::FontFamily::Monospace),
+            ),
+        ]
+        .into();
+        style.visuals.weak_text_color = Some(COLOR_MUTED);
+
+        let border = Color32::from_rgb(96, 104, 114);
+        let accent = COLOR_ACCENT;
+        let background = Color32::from_rgb(28, 31, 35);
+        let surface = Color32::from_rgb(42, 46, 51);
+        let surface_hover = Color32::from_rgb(56, 61, 68);
+        let surface_active = Color32::from_rgb(70, 76, 84);
+        let text = Color32::from_rgb(226, 229, 233);
+
+        let visuals = &mut style.visuals;
+        visuals.panel_fill = background;
+        visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::ZERO;
+            widget.expansion = 0.0;
+        }
+
+        visuals.widgets.noninteractive.bg_fill = background;
+        visuals.widgets.noninteractive.weak_bg_fill = background;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, text);
+
+        visuals.widgets.inactive.bg_fill = surface;
+        visuals.widgets.inactive.weak_bg_fill = surface;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, text);
+
+        visuals.widgets.hovered.bg_fill = surface_hover;
+        visuals.widgets.hovered.weak_bg_fill = surface_hover;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, text);
+
+        visuals.widgets.active.bg_fill = surface_active;
+        visuals.widgets.active.weak_bg_fill = surface_active;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, text);
+
+        visuals.widgets.open.bg_fill = surface_hover;
+        visuals.widgets.open.weak_bg_fill = surface_hover;
+        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, accent);
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, text);
+
+        visuals.selection.bg_fill = Color32::from_rgb(88, 74, 40);
+        visuals.selection.stroke = egui::Stroke::new(1.0, accent);
+    });
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "jetbrains_mono".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-Regular.ttf"
+        ))),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "jetbrains_mono".to_owned());
+    }
+    fonts.font_data.insert(
+        "lucide_icons".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/lucide-icons.ttf"
+        ))),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("icons".into()),
+        vec!["lucide_icons".to_owned()],
+    );
+    ctx.set_fonts(fonts);
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{:.2} MB", value / MB)
+    }
+}
+
+fn percent_change(new_bytes: u64, old_bytes: u64) -> String {
+    if old_bytes == 0 {
+        return String::new();
+    }
+    let pct = (new_bytes as f64 / old_bytes as f64 - 1.0) * 100.0;
+    if pct <= 0.0 {
+        format!(" (-{:.0}%)", -pct)
+    } else {
+        format!(" (+{:.0}%)", pct)
+    }
+}
+
+/// Extrapolates the whole folder's output weight from the compression ratio
+/// observed on the reference (previewed) photo.
+fn estimate_folder_output(
+    total_bytes: u64,
+    sample_original_bytes: u64,
+    sample_estimated_bytes: u64,
+) -> u64 {
+    if sample_original_bytes == 0 {
+        return total_bytes;
+    }
+    (u128::from(total_bytes) * u128::from(sample_estimated_bytes)
+        / u128::from(sample_original_bytes)) as u64
+}
+
+fn open_folder(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = std::process::Command::new("explorer");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    let _ = command.arg(path).spawn();
 }
 
 fn texture_from_rgba(ctx: &egui::Context, name: &str, image: &RgbaImage) -> TextureHandle {
@@ -875,7 +1393,12 @@ fn step_index(index: usize, len: usize, delta: isize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, SizeMode, WatermarkSize, preview_watermark_size, step_index};
+    use super::{
+        Options, SizeMode, WatermarkSize, estimate_folder_output, estimate_jpeg_size, format_bytes,
+        percent_change, preview_watermark_size, step_index,
+    };
+    use crate::core::encode;
+    use image::{Rgba, RgbaImage};
 
     #[test]
     fn step_index_wraps_in_both_directions() {
@@ -894,8 +1417,25 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(
-            preview_watermark_size(&options, 1100, 5500),
+            preview_watermark_size(&options, 1100, 5500, 3667),
             WatermarkSize::Pixels(40)
+        );
+    }
+
+    #[test]
+    fn fixed_pixels_account_for_the_resize_stage() {
+        let options = Options {
+            size_mode: SizeMode::Pixels,
+            scale_px: 200,
+            resize_enabled: true,
+            max_side_px: 2000,
+            ..Options::default()
+        };
+        // Final width is 2000px, so 200px is 10% of the output; on an 1100px
+        // preview that is 110px.
+        assert_eq!(
+            preview_watermark_size(&options, 1100, 5500, 3667),
+            WatermarkSize::Pixels(110)
         );
     }
 
@@ -903,8 +1443,69 @@ mod tests {
     fn percentage_size_is_unchanged_in_the_preview() {
         let options = Options::default();
         assert_eq!(
-            preview_watermark_size(&options, 1100, 5500),
+            preview_watermark_size(&options, 1100, 5500, 3667),
             WatermarkSize::Percent(20)
         );
+    }
+
+    #[test]
+    fn estimate_matches_encoding_when_sample_is_full_size() {
+        let image = RgbaImage::from_pixel(60, 40, Rgba([90, 120, 150, 255]));
+        let options = Options::default();
+        let encoded = encode::encode_jpeg(&image, options.effective_jpeg_quality())
+            .unwrap()
+            .len() as u64;
+        assert_eq!(estimate_jpeg_size(&image, &options, 60, 40), Some(encoded));
+    }
+
+    #[test]
+    fn estimate_scales_with_the_final_pixel_count() {
+        let image = RgbaImage::from_pixel(60, 40, Rgba([90, 120, 150, 255]));
+        let options = Options::default();
+        let base = estimate_jpeg_size(&image, &options, 60, 40).unwrap();
+        let scaled = estimate_jpeg_size(&image, &options, 120, 80).unwrap();
+        assert_eq!(scaled, base * 4);
+
+        let resized = Options {
+            resize_enabled: true,
+            max_side_px: 120,
+            ..Options::default()
+        };
+        assert_eq!(estimate_jpeg_size(&image, &resized, 60, 40), Some(base));
+    }
+
+    #[test]
+    fn estimate_is_absent_when_compression_is_disabled() {
+        let image = RgbaImage::from_pixel(10, 10, Rgba([0, 0, 0, 255]));
+        let options = Options {
+            compression_enabled: false,
+            watermark_enabled: true,
+            ..Options::default()
+        };
+        assert_eq!(estimate_jpeg_size(&image, &options, 10, 10), None);
+    }
+
+    #[test]
+    fn byte_formatting_is_human_readable() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024 / 2), "2.50 MB");
+    }
+
+    #[test]
+    fn folder_output_estimate_scales_with_the_reference_ratio() {
+        assert_eq!(estimate_folder_output(1000, 100, 25), 250);
+        assert_eq!(estimate_folder_output(1000, 0, 25), 1000);
+        assert_eq!(
+            estimate_folder_output(u64::MAX, 3, 2),
+            (u64::MAX as u128 * 2 / 3) as u64
+        );
+    }
+
+    #[test]
+    fn percent_change_formats_savings_and_growth() {
+        assert_eq!(percent_change(75, 100), " (-25%)");
+        assert_eq!(percent_change(125, 100), " (+25%)");
+        assert_eq!(percent_change(100, 0), "");
     }
 }

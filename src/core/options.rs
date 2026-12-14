@@ -114,6 +114,12 @@ pub struct Options {
     pub scale_px: u32,
     pub opacity_pct: u32,
     pub white_to_transparent: bool,
+    /// Stage 1: re-encode JPEGs, optionally limiting their longest side.
+    pub compression_enabled: bool,
+    pub resize_enabled: bool,
+    pub max_side_px: u32,
+    /// Stage 2: draw the watermark.
+    pub watermark_enabled: bool,
     pub subfolder: String,
     pub naming: Naming,
     pub recursive: bool,
@@ -129,6 +135,35 @@ impl Options {
             SizeMode::Pixels => WatermarkSize::Pixels(self.scale_px),
         }
     }
+
+    pub fn has_work(&self) -> bool {
+        self.compression_enabled || self.watermark_enabled
+    }
+
+    /// Compression defines the output quality; watermark-only output keeps
+    /// maximum quality.
+    pub fn effective_jpeg_quality(&self) -> u8 {
+        if self.compression_enabled {
+            self.jpeg_quality
+        } else {
+            100
+        }
+    }
+
+    /// Final dimensions after the optional resize step (never upscales).
+    pub fn resized_dimensions(&self, width: u32, height: u32) -> (u32, u32) {
+        if !(self.compression_enabled && self.resize_enabled) || self.max_side_px == 0 {
+            return (width, height);
+        }
+        let longest = width.max(height);
+        if longest == 0 || longest <= self.max_side_px {
+            return (width, height);
+        }
+        let scale = f64::from(self.max_side_px) / f64::from(longest);
+        let new_width = (f64::from(width) * scale).round().max(1.0) as u32;
+        let new_height = (f64::from(height) * scale).round().max(1.0) as u32;
+        (new_width, new_height)
+    }
 }
 
 impl Default for Options {
@@ -140,6 +175,10 @@ impl Default for Options {
             scale_px: 200,
             opacity_pct: 100,
             white_to_transparent: false,
+            compression_enabled: true,
+            resize_enabled: false,
+            max_side_px: 2048,
+            watermark_enabled: false,
             subfolder: "watermarked".to_string(),
             naming: Naming::Same,
             recursive: true,
@@ -202,12 +241,59 @@ mod tests {
         assert_eq!(opts.scale_px, 200);
         assert_eq!(opts.opacity_pct, 100);
         assert!(!opts.white_to_transparent);
+        assert!(opts.compression_enabled);
+        assert!(!opts.resize_enabled);
+        assert_eq!(opts.max_side_px, 2048);
+        assert!(!opts.watermark_enabled);
         assert_eq!(opts.subfolder, "watermarked");
         assert_eq!(opts.naming, Naming::Same);
         assert!(opts.recursive);
         assert_eq!(opts.jpeg_quality, 92);
         assert_eq!(opts.exif_mode, ExifMode::Preserve);
         assert!(opts.overwrite);
+    }
+
+    #[test]
+    fn effective_quality_uses_100_when_only_watermark_is_enabled() {
+        let mut opts = Options {
+            compression_enabled: false,
+            watermark_enabled: true,
+            jpeg_quality: 70,
+            ..Options::default()
+        };
+        assert_eq!(opts.effective_jpeg_quality(), 100);
+
+        opts.compression_enabled = true;
+        assert_eq!(opts.effective_jpeg_quality(), 70);
+    }
+
+    #[test]
+    fn resize_only_applies_inside_the_compression_stage_and_never_upscales() {
+        let mut opts = Options {
+            resize_enabled: true,
+            max_side_px: 1000,
+            ..Options::default()
+        };
+        assert_eq!(opts.resized_dimensions(4000, 3000), (1000, 750));
+        assert_eq!(opts.resized_dimensions(800, 600), (800, 600));
+
+        opts.compression_enabled = false;
+        assert_eq!(opts.resized_dimensions(4000, 3000), (4000, 3000));
+    }
+
+    #[test]
+    fn has_work_requires_at_least_one_stage() {
+        let mut opts = Options {
+            compression_enabled: false,
+            watermark_enabled: false,
+            ..Options::default()
+        };
+        assert!(!opts.has_work());
+        opts.watermark_enabled = true;
+        assert!(opts.has_work());
+        opts.watermark_enabled = false;
+        opts.compression_enabled = true;
+        assert!(opts.has_work());
     }
 
     #[test]

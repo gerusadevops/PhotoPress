@@ -57,6 +57,14 @@ pub fn collect_jobs(source: &Path, options: &Options) -> io::Result<Vec<Job>> {
     Ok(jobs)
 }
 
+/// Sum of the file sizes of the jobs' inputs, in bytes.
+pub fn total_bytes(jobs: &[Job]) -> u64 {
+    jobs.iter()
+        .filter_map(|job| fs::metadata(&job.input).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
 fn walk(
     root: &Path,
     dir: &Path,
@@ -207,6 +215,14 @@ mod tests {
         assert!(!is_jpeg(Path::new("._DSC02259.JPG")));
         assert!(!is_jpeg(Path::new(".hidden.jpg")));
         assert!(is_jpeg(Path::new("DSC02259.JPG")));
+    }
+
+    #[test]
+    fn total_bytes_sums_the_input_files() {
+        let dir = tree();
+        let jobs = collect_jobs(dir.path(), &Options::default()).unwrap();
+        // write() stores 15 bytes per file and the tree has 4 real JPGs.
+        assert_eq!(total_bytes(&jobs), 4 * 15);
     }
 
     #[test]
