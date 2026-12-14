@@ -1,0 +1,227 @@
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::options::{Naming, Options};
+
+/// A single input/output pair to process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub input: PathBuf,
+    pub output: PathBuf,
+}
+
+pub fn is_jpeg(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    // macOS creates AppleDouble resource forks (`._DSC0001.JPG`) on exFAT/FAT
+    // volumes such as camera SD cards; they are not images. Skip all dotfiles.
+    if name.starts_with('.') {
+        return false;
+    }
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+}
+
+pub fn output_file_name(file_name: &OsStr, naming: Naming) -> OsString {
+    match naming {
+        Naming::Same => file_name.to_os_string(),
+        Naming::Suffix => {
+            let path = Path::new(file_name);
+            let stem = path.file_stem().unwrap_or(file_name);
+            let ext = path.extension().unwrap_or(OsStr::new("jpg"));
+            let mut name = stem.to_os_string();
+            name.push("_wm.");
+            name.push(ext);
+            name
+        }
+        Naming::Prefix => {
+            let mut name = OsString::from("wm_");
+            name.push(file_name);
+            name
+        }
+    }
+}
+
+/// Returns every JPG under `source` mapped to its destination inside the output
+/// subfolder. The output subfolder itself is never scanned, so repeated runs
+/// don't re-watermark their own output.
+pub fn collect_jobs(source: &Path, options: &Options) -> io::Result<Vec<Job>> {
+    let out_root = source.join(options.subfolder.trim());
+    let mut jobs = Vec::new();
+    walk(source, source, &out_root, options, &mut jobs)?;
+    jobs.sort_by(|a, b| a.input.cmp(&b.input));
+    Ok(jobs)
+}
+
+fn walk(
+    root: &Path,
+    dir: &Path,
+    out_root: &Path,
+    options: &Options,
+    jobs: &mut Vec<Job>,
+) -> io::Result<()> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+
+        if file_type.is_dir() {
+            if path == *out_root {
+                continue;
+            }
+            if options.recursive {
+                walk(root, &path, out_root, options, jobs)?;
+            }
+        } else if file_type.is_file() && is_jpeg(&path) {
+            let relative = match path.strip_prefix(root) {
+                Ok(relative) => relative,
+                Err(_) => continue,
+            };
+            let file_name = relative.file_name().unwrap_or(OsStr::new(""));
+            let relative_dir = relative.parent().unwrap_or(Path::new(""));
+            let output = out_root
+                .join(relative_dir)
+                .join(output_file_name(file_name, options.naming));
+            jobs.push(Job {
+                input: path,
+                output,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"not a real jpeg").unwrap();
+    }
+
+    fn tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("a.jpg"));
+        write(&root.join("b.JPEG"));
+        write(&root.join("c.png"));
+        write(&root.join("notes.txt"));
+        write(&root.join("._a.jpg"));
+        write(&root.join(".hidden.jpg"));
+        write(&root.join("nested/d.jpg"));
+        write(&root.join("nested/deeper/e.Jpg"));
+        write(&root.join("watermarked/old.jpg"));
+        dir
+    }
+
+    #[test]
+    fn matches_extensions_case_insensitively() {
+        assert!(is_jpeg(Path::new("photo.jpg")));
+        assert!(is_jpeg(Path::new("photo.JPEG")));
+        assert!(is_jpeg(Path::new("photo.Jpg")));
+        assert!(!is_jpeg(Path::new("photo.png")));
+        assert!(!is_jpeg(Path::new("photo")));
+    }
+
+    #[test]
+    fn collects_recursively_and_skips_output_folder() {
+        let dir = tree();
+        let options = Options::default();
+        let jobs = collect_jobs(dir.path(), &options).unwrap();
+
+        let inputs: Vec<String> = jobs
+            .iter()
+            .map(|job| {
+                job.input
+                    .strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            inputs,
+            vec!["a.jpg", "b.JPEG", "nested/d.jpg", "nested/deeper/e.Jpg"]
+        );
+        assert!(
+            !jobs
+                .iter()
+                .any(|job| job.input.starts_with(dir.path().join("watermarked")))
+        );
+    }
+
+    #[test]
+    fn maps_outputs_preserving_structure_and_naming() {
+        let dir = tree();
+        let options = Options {
+            naming: Naming::Suffix,
+            ..Options::default()
+        };
+        let jobs = collect_jobs(dir.path(), &options).unwrap();
+
+        let outputs: Vec<String> = jobs
+            .iter()
+            .map(|job| {
+                job.output
+                    .strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            vec![
+                "watermarked/a_wm.jpg",
+                "watermarked/b_wm.JPEG",
+                "watermarked/nested/d_wm.jpg",
+                "watermarked/nested/deeper/e_wm.Jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn non_recursive_only_scans_top_level() {
+        let dir = tree();
+        let options = Options {
+            recursive: false,
+            ..Options::default()
+        };
+        let jobs = collect_jobs(dir.path(), &options).unwrap();
+        assert_eq!(jobs.len(), 2);
+    }
+
+    #[test]
+    fn ignores_hidden_and_appledouble_files() {
+        assert!(!is_jpeg(Path::new("._DSC02259.JPG")));
+        assert!(!is_jpeg(Path::new(".hidden.jpg")));
+        assert!(is_jpeg(Path::new("DSC02259.JPG")));
+    }
+
+    #[test]
+    fn output_names_follow_the_selected_strategy() {
+        assert_eq!(
+            output_file_name(OsStr::new("photo.jpg"), Naming::Same),
+            OsString::from("photo.jpg")
+        );
+        assert_eq!(
+            output_file_name(OsStr::new("photo.jpeg"), Naming::Suffix),
+            OsString::from("photo_wm.jpeg")
+        );
+        assert_eq!(
+            output_file_name(OsStr::new("photo.jpg"), Naming::Prefix),
+            OsString::from("wm_photo.jpg")
+        );
+    }
+}
