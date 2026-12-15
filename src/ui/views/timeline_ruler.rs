@@ -33,6 +33,8 @@ struct ChipLayout<'a> {
 struct DeckColumn<'a> {
     marker: &'a TimelineMarker,
     time_label: String,
+    show_day: bool,
+    show_folder: bool,
     rect: Rect,
     chip_rect: Rect,
 }
@@ -80,100 +82,136 @@ pub(super) fn paint_timeline_ruler(
         return None;
     }
 
-    let measure = |marker: &TimelineMarker| -> (f32, f32) {
-        (
-            aligned_chip_width(&painter, marker, thumb_display),
-            stacked_column_width(&painter, marker),
-        )
-    };
-    let left_stack = compute_side_stack(
-        &timeline.markers,
-        DeckSide::Left,
-        viewport.min.x,
-        viewport.max.x,
-        stride,
-        thumb_display,
-        &measure,
-    );
-    let right_stack = compute_side_stack(
-        &timeline.markers,
-        DeckSide::Right,
-        viewport.min.x,
-        viewport.max.x,
-        stride,
-        thumb_display,
-        &measure,
-    );
-    let free_left_content = stack_inner_edge(
-        DeckSide::Left,
-        &left_stack,
-        viewport.min.x,
-        viewport.max.x,
-        &measure,
-    )
-    .unwrap_or(viewport.min.x);
-    let free_right_content = stack_inner_edge(
-        DeckSide::Right,
-        &right_stack,
-        viewport.min.x,
-        viewport.max.x,
-        &measure,
-    )
-    .unwrap_or(viewport.max.x);
-
-    let mut stacked_positions: Vec<usize> =
-        Vec::with_capacity(left_stack.len() + right_stack.len());
-    stacked_positions.extend(
-        left_stack
-            .iter()
-            .chain(right_stack.iter())
-            .map(|marker| marker.display_pos),
-    );
-    let visible: Vec<&TimelineMarker> = timeline
+    let chip_font = label_font();
+    let mut day_positions: Vec<usize> = timeline
         .markers
         .iter()
-        .filter(|marker| !stacked_positions.contains(&marker.display_pos))
-        .filter(|marker| marker_intersects_viewport(marker, viewport, stride, thumb_display))
+        .filter(|marker| marker.day_start)
+        .map(|marker| marker.display_pos)
         .collect();
-
-    let mut clicked = None;
-    let chip_font = label_font();
-    let chip_view_left = origin.x + free_left_content + CHIP_GAP;
-    let chip_view_right = origin.x + free_right_content - CHIP_GAP;
+    let mut folder_positions: Vec<usize> = timeline
+        .markers
+        .iter()
+        .filter(|marker| marker.folder_start)
+        .map(|marker| marker.display_pos)
+        .collect();
+    let mut left_stack: Vec<&TimelineMarker> = Vec::new();
+    let mut right_stack: Vec<&TimelineMarker> = Vec::new();
+    let mut free_left_content = viewport.min.x;
+    let mut free_right_content = viewport.max.x;
     let mut chips: Vec<ChipLayout<'_>> = Vec::new();
-    let mut previous_right = f32::NEG_INFINITY;
-    if chip_view_right > chip_view_left + 2.0 {
-        for marker in &visible {
-            let Some(start_time) = marker.start_time else {
-                continue;
-            };
-            let label = start_time.format_time();
-            let width = painter
-                .layout_no_wrap(label.clone(), chip_font.clone(), COLOR_LABEL)
-                .size()
-                .x
-                + CHIP_PADDING_X * 2.0;
-            let anchor = origin.x + marker.display_pos as f32 * stride + thumb_display * 0.5;
-            let left = place_chip(
-                anchor - width * 0.5,
-                width,
-                chip_view_left,
-                chip_view_right,
-                previous_right,
-            );
-            let rect = Rect::from_min_size(
-                Pos2::new(left, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
-                egui::vec2(width, CHIP_HEIGHT),
-            );
-            previous_right = rect.right();
-            chips.push(ChipLayout {
-                marker,
-                label,
-                rect,
-            });
+
+    for _ in 0..6 {
+        let day_snapshot = day_positions.clone();
+        let folder_snapshot = folder_positions.clone();
+        let measure = |marker: &TimelineMarker| -> (f32, f32) {
+            let show_day = day_snapshot.contains(&marker.display_pos);
+            let show_folder = folder_snapshot.contains(&marker.display_pos);
+            (
+                aligned_chip_width(&painter, marker, thumb_display),
+                stacked_column_width(&painter, marker, show_day, show_folder),
+            )
+        };
+        left_stack = compute_side_stack(
+            &timeline.markers,
+            DeckSide::Left,
+            viewport.min.x,
+            viewport.max.x,
+            stride,
+            thumb_display,
+            &measure,
+        );
+        right_stack = compute_side_stack(
+            &timeline.markers,
+            DeckSide::Right,
+            viewport.min.x,
+            viewport.max.x,
+            stride,
+            thumb_display,
+            &measure,
+        );
+        free_left_content = stack_inner_edge(
+            DeckSide::Left,
+            &left_stack,
+            viewport.min.x,
+            viewport.max.x,
+            &measure,
+        )
+        .unwrap_or(viewport.min.x);
+        free_right_content = stack_inner_edge(
+            DeckSide::Right,
+            &right_stack,
+            viewport.min.x,
+            viewport.max.x,
+            &measure,
+        )
+        .unwrap_or(viewport.max.x);
+
+        let mut stacked_positions: Vec<usize> =
+            Vec::with_capacity(left_stack.len() + right_stack.len());
+        stacked_positions.extend(
+            left_stack
+                .iter()
+                .chain(right_stack.iter())
+                .map(|marker| marker.display_pos),
+        );
+        let visible: Vec<&TimelineMarker> = timeline
+            .markers
+            .iter()
+            .filter(|marker| !stacked_positions.contains(&marker.display_pos))
+            .filter(|marker| marker_intersects_viewport(marker, viewport, stride, thumb_display))
+            .collect();
+
+        let chip_view_left = origin.x + free_left_content + CHIP_GAP;
+        let chip_view_right = origin.x + free_right_content - CHIP_GAP;
+        chips.clear();
+        let mut previous_right = f32::NEG_INFINITY;
+        if chip_view_right > chip_view_left + 2.0 {
+            for marker in &visible {
+                let Some(start_time) = marker.start_time else {
+                    continue;
+                };
+                let label = start_time.format_time();
+                let width = painter
+                    .layout_no_wrap(label.clone(), chip_font.clone(), COLOR_LABEL)
+                    .size()
+                    .x
+                    + CHIP_PADDING_X * 2.0;
+                let anchor = origin.x + marker.display_pos as f32 * stride + thumb_display * 0.5;
+                let left = place_chip(
+                    anchor - width * 0.5,
+                    width,
+                    chip_view_left,
+                    chip_view_right,
+                    previous_right,
+                );
+                let rect = Rect::from_min_size(
+                    Pos2::new(left, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
+                    egui::vec2(width, CHIP_HEIGHT),
+                );
+                previous_right = rect.right();
+                chips.push(ChipLayout {
+                    marker,
+                    label,
+                    rect,
+                });
+            }
         }
+
+        let mut displayed: Vec<&TimelineMarker> =
+            Vec::with_capacity(left_stack.len() + chips.len() + right_stack.len());
+        displayed.extend(left_stack.iter().copied());
+        displayed.extend(chips.iter().map(|chip| chip.marker));
+        displayed.extend(right_stack.iter().copied());
+        let (new_day, new_folder) = assign_top_labels(&displayed);
+        if new_day == day_positions && new_folder == folder_positions {
+            break;
+        }
+        day_positions = new_day;
+        folder_positions = new_folder;
     }
 
+    let mut clicked = None;
     let day_font = label_font();
     let folder_font = folder_font();
     let folder_icon_font = folder_icon_font();
@@ -183,7 +221,7 @@ pub(super) fn paint_timeline_ruler(
     for chip in &chips {
         let marker = chip.marker;
         let photo_left = origin.x + marker.display_pos as f32 * stride;
-        if marker.day_start
+        if day_positions.contains(&marker.display_pos)
             && let Some(start_time) = marker.start_time
         {
             let galley =
@@ -213,7 +251,7 @@ pub(super) fn paint_timeline_ruler(
                 last_top_right = rect.right();
             }
         }
-        if marker.folder_start
+        if folder_positions.contains(&marker.display_pos)
             && let Some(folder) = &marker.folder
         {
             let icon_galley = painter.layout_no_wrap(
@@ -319,6 +357,8 @@ pub(super) fn paint_timeline_ruler(
         DeckSide::Left,
         &timeline.eligible_originals,
         current,
+        &day_positions,
+        &folder_positions,
         tooltips,
     ) {
         clicked = Some(index);
@@ -334,6 +374,8 @@ pub(super) fn paint_timeline_ruler(
         DeckSide::Right,
         &timeline.eligible_originals,
         current,
+        &day_positions,
+        &folder_positions,
         tooltips,
     ) {
         clicked = Some(index);
@@ -359,15 +401,25 @@ fn paint_deck(
     side: DeckSide,
     eligible_originals: &[usize],
     current: usize,
+    day_positions: &[usize],
+    folder_positions: &[usize],
     tooltips: bool,
 ) -> Option<usize> {
     if markers.is_empty() {
         return None;
     }
     let deck_font = label_font();
+    let column_width = |marker: &TimelineMarker| {
+        stacked_column_width(
+            painter,
+            marker,
+            day_positions.contains(&marker.display_pos),
+            folder_positions.contains(&marker.display_pos),
+        )
+    };
     let total_width = markers
         .iter()
-        .map(|marker| stacked_column_width(painter, marker))
+        .map(|marker| column_width(marker))
         .sum::<f32>()
         + STACK_GAP * (markers.len() - 1) as f32;
     let start_left = match side {
@@ -376,8 +428,8 @@ fn paint_deck(
     };
     let mut cursor = start_left;
     let mut columns = Vec::with_capacity(markers.len());
-    for marker in markers {
-        let width = stacked_column_width(painter, marker);
+    for marker in deck_visual_markers(markers, side) {
+        let width = column_width(marker);
         let rect = Rect::from_min_size(
             Pos2::new(cursor, ruler_top),
             egui::vec2(width, RULER_HEIGHT),
@@ -389,6 +441,8 @@ fn paint_deck(
         columns.push(DeckColumn {
             marker,
             time_label: stacked_time_label(marker),
+            show_day: day_positions.contains(&marker.display_pos),
+            show_folder: folder_positions.contains(&marker.display_pos),
             rect,
             chip_rect,
         });
@@ -418,7 +472,7 @@ fn paint_deck(
     }
     for column in &columns {
         let marker = column.marker;
-        if let Some(day) = stacked_day_label(marker) {
+        if let Some(day) = stacked_day_label(marker, column.show_day) {
             painter.line_segment(
                 [
                     Pos2::new(column.rect.left(), ruler_top),
@@ -437,8 +491,8 @@ fn paint_deck(
                 COLOR_SECTION,
             );
         }
-        if let Some(folder) = stacked_folder_label(marker) {
-            let day_width = stacked_day_label(marker)
+        if let Some(folder) = stacked_folder_label(marker, column.show_folder) {
+            let day_width = stacked_day_label(marker, column.show_day)
                 .map(|day| {
                     painter
                         .layout_no_wrap(day, label_font(), COLOR_SECTION)
@@ -528,6 +582,44 @@ fn paint_deck(
         return Some(columns[target].marker.original_index);
     }
     None
+}
+
+fn deck_visual_markers<'a>(
+    markers: &[&'a TimelineMarker],
+    side: DeckSide,
+) -> Vec<&'a TimelineMarker> {
+    match side {
+        DeckSide::Left => markers.iter().rev().copied().collect(),
+        DeckSide::Right => markers.to_vec(),
+    }
+}
+
+fn assign_top_labels(displayed: &[&TimelineMarker]) -> (Vec<usize>, Vec<usize>) {
+    let mut markers = displayed.to_vec();
+    markers.sort_by_key(|marker| marker.display_pos);
+    let mut day_positions = Vec::new();
+    let mut folder_positions = Vec::new();
+    let mut previous_day: Option<i64> = None;
+    let mut previous_folder: Option<&str> = None;
+    for marker in markers {
+        if let Some(time) = marker.start_time {
+            let day = time.day_number();
+            if previous_day != Some(day) {
+                day_positions.push(marker.display_pos);
+                previous_day = Some(day);
+            }
+        } else {
+            previous_day = None;
+        }
+        let folder = marker.folder.as_deref();
+        if folder != previous_folder {
+            if folder.is_some() {
+                folder_positions.push(marker.display_pos);
+            }
+            previous_folder = folder;
+        }
+    }
+    (day_positions, folder_positions)
 }
 
 fn compute_side_stack<'a>(
@@ -657,22 +749,23 @@ fn stacked_time_label(marker: &TimelineMarker) -> String {
     }
 }
 
-fn stacked_day_label(marker: &TimelineMarker) -> Option<String> {
-    marker
-        .day_start
+fn stacked_day_label(marker: &TimelineMarker, show_day: bool) -> Option<String> {
+    show_day
         .then(|| marker.start_time.map(|time| time.format_day()))
         .flatten()
 }
 
-fn stacked_folder_label(marker: &TimelineMarker) -> Option<&str> {
-    marker
-        .folder_start
-        .then_some(marker.folder.as_deref())
-        .flatten()
+fn stacked_folder_label(marker: &TimelineMarker, show_folder: bool) -> Option<&str> {
+    show_folder.then_some(marker.folder.as_deref()).flatten()
 }
 
-fn stacked_top_width(painter: &egui::Painter, marker: &TimelineMarker) -> f32 {
-    let day_width = stacked_day_label(marker)
+fn stacked_top_width(
+    painter: &egui::Painter,
+    marker: &TimelineMarker,
+    show_day: bool,
+    show_folder: bool,
+) -> f32 {
+    let day_width = stacked_day_label(marker, show_day)
         .map(|day| {
             painter
                 .layout_no_wrap(day, label_font(), COLOR_SECTION)
@@ -680,7 +773,7 @@ fn stacked_top_width(painter: &egui::Painter, marker: &TimelineMarker) -> f32 {
                 .x
         })
         .unwrap_or(0.0);
-    let folder_width = stacked_folder_label(marker)
+    let folder_width = stacked_folder_label(marker, show_folder)
         .map(|folder| {
             painter
                 .layout_no_wrap(ICON_FOLDER.to_string(), folder_icon_font(), COLOR_MUTED)
@@ -706,13 +799,18 @@ fn stacked_top_width(painter: &egui::Painter, marker: &TimelineMarker) -> f32 {
     if width > 0.0 { width + 4.0 } else { width }
 }
 
-fn stacked_column_width(painter: &egui::Painter, marker: &TimelineMarker) -> f32 {
+fn stacked_column_width(
+    painter: &egui::Painter,
+    marker: &TimelineMarker,
+    show_day: bool,
+    show_folder: bool,
+) -> f32 {
     let time_width = painter
         .layout_no_wrap(stacked_time_label(marker), label_font(), COLOR_LABEL)
         .size()
         .x
         + CHIP_PADDING_X * 2.0;
-    time_width.max(stacked_top_width(painter, marker))
+    time_width.max(stacked_top_width(painter, marker, show_day, show_folder))
 }
 
 fn marker_intersects_viewport(
@@ -886,10 +984,50 @@ mod tests {
     }
 
     #[test]
+    fn deck_places_farthest_outward_and_nearest_toward_center() {
+        let markers = [marker(32), marker(0)];
+        let refs: Vec<&TimelineMarker> = markers.iter().collect();
+        let left: Vec<usize> = deck_visual_markers(&refs, DeckSide::Left)
+            .iter()
+            .map(|marker| marker.display_pos)
+            .collect();
+        assert_eq!(left, vec![0, 32]);
+        let right: Vec<usize> = deck_visual_markers(&refs, DeckSide::Right)
+            .iter()
+            .map(|marker| marker.display_pos)
+            .collect();
+        assert_eq!(right, vec![32, 0]);
+    }
+
+    #[test]
+    fn top_labels_follow_the_earliest_displayed_marker_of_each_group() {
+        let mut older = marker(40);
+        older.start_time =
+            Some(crate::domain::timeline::PhotoTime::new(2026, 11, 6, 10, 0, 0).unwrap());
+        let mut next_day = marker(50);
+        next_day.start_time =
+            Some(crate::domain::timeline::PhotoTime::new(2026, 11, 7, 9, 0, 0).unwrap());
+        let (days, _) = assign_top_labels(&[&next_day, &older]);
+        assert_eq!(days, vec![40, 50]);
+
+        let mut first = marker(10);
+        first.folder = Some("day1".to_string());
+        let mut second = marker(20);
+        second.folder = Some("day1".to_string());
+        let mut third = marker(30);
+        third.folder = Some("day2".to_string());
+        let (_, folders) = assign_top_labels(&[&third, &second, &first]);
+        assert_eq!(folders, vec![10, 30]);
+    }
+
+    #[test]
     fn date_and_time_markers_keep_separate_labels() {
         let mut day_marker = marker(0);
         day_marker.day_start = true;
-        assert_eq!(stacked_day_label(&day_marker).as_deref(), Some("Nov 6"));
+        assert_eq!(
+            stacked_day_label(&day_marker, true).as_deref(),
+            Some("Nov 6")
+        );
         assert_eq!(stacked_time_label(&day_marker), "9am");
     }
 }
