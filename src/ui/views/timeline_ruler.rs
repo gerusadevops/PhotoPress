@@ -1,7 +1,6 @@
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke};
 
-use crate::ui::state::TimelineMarker;
-use crate::ui::state::TimelineSnapshot;
+use crate::ui::state::{TimelineMarker, TimelineSnapshot};
 use crate::ui::theme::{
     COLOR_ACCENT, COLOR_BORDER, COLOR_LABEL, COLOR_MUTED, COLOR_SECTION, COLOR_SURFACE_DARK,
     ICON_FOLDER,
@@ -14,15 +13,35 @@ const TOP_BAND_HEIGHT: f32 = 12.0;
 const CHIP_HEIGHT: f32 = 15.0;
 const CHIP_PADDING_X: f32 = 5.0;
 const CHIP_GAP: f32 = 3.0;
-const DECK_OFFSET: f32 = 22.0;
-const MAX_STACKED: usize = 3;
+const STACK_GAP: f32 = 4.0;
+const DECK_MARGIN: f32 = 2.0;
+const MAX_STACKED_MOMENTS: usize = 3;
+const CANDIDATE_LIMIT: usize = 32;
+const MAX_CHIP_WIDTH: f32 = 160.0;
+const STACK_WINDOW_EXTRA: f32 = 320.0;
 const LABEL_FONT_SIZE: f32 = 10.0;
+const FOLDER_FONT_SIZE: f32 = 9.5;
+const FOLDER_ICON_SIZE: f32 = 9.0;
 const DAY_LINE_ALPHA: u8 = 90;
 
 struct ChipLayout<'a> {
     marker: &'a TimelineMarker,
     label: String,
     rect: Rect,
+}
+
+struct DeckColumn<'a> {
+    marker: &'a TimelineMarker,
+    time_label: String,
+    rect: Rect,
+    chip_rect: Rect,
+}
+
+struct StackCandidate<'a> {
+    marker: &'a TimelineMarker,
+    aligned_left_u: f32,
+    stacked_width: f32,
+    u_anchor: f32,
 }
 
 /// Paints the temporal ruler and returns the photo index of a clicked marker.
@@ -61,52 +80,138 @@ pub(super) fn paint_timeline_ruler(
         return None;
     }
 
+    let measure = |marker: &TimelineMarker| -> (f32, f32) {
+        (
+            aligned_chip_width(&painter, marker, thumb_display),
+            stacked_column_width(&painter, marker),
+        )
+    };
+    let left_stack = compute_side_stack(
+        &timeline.markers,
+        DeckSide::Left,
+        viewport.min.x,
+        viewport.max.x,
+        stride,
+        thumb_display,
+        &measure,
+    );
+    let right_stack = compute_side_stack(
+        &timeline.markers,
+        DeckSide::Right,
+        viewport.min.x,
+        viewport.max.x,
+        stride,
+        thumb_display,
+        &measure,
+    );
+    let free_left_content = stack_inner_edge(
+        DeckSide::Left,
+        &left_stack,
+        viewport.min.x,
+        viewport.max.x,
+        &measure,
+    )
+    .unwrap_or(viewport.min.x);
+    let free_right_content = stack_inner_edge(
+        DeckSide::Right,
+        &right_stack,
+        viewport.min.x,
+        viewport.max.x,
+        &measure,
+    )
+    .unwrap_or(viewport.max.x);
+
+    let mut stacked_positions: Vec<usize> =
+        Vec::with_capacity(left_stack.len() + right_stack.len());
+    stacked_positions.extend(
+        left_stack
+            .iter()
+            .chain(right_stack.iter())
+            .map(|marker| marker.display_pos),
+    );
     let visible: Vec<&TimelineMarker> = timeline
         .markers
         .iter()
+        .filter(|marker| !stacked_positions.contains(&marker.display_pos))
         .filter(|marker| marker_intersects_viewport(marker, viewport, stride, thumb_display))
-        .collect();
-    let upcoming: Vec<&TimelineMarker> = timeline
-        .markers
-        .iter()
-        .filter(|marker| {
-            (marker.display_pos as f32) * stride > viewport.max.x
-                && !marker_intersects_viewport(marker, viewport, stride, thumb_display)
-        })
-        .take(MAX_STACKED)
         .collect();
 
     let mut clicked = None;
-    let mut last_top_right = f32::NEG_INFINITY;
-    let day_font = FontId::new(LABEL_FONT_SIZE, FontFamily::Proportional);
-    let folder_font = FontId::new(9.5, FontFamily::Proportional);
-    let folder_icon_font = FontId::new(9.0, FontFamily::Name("icons".into()));
+    let chip_font = label_font();
+    let chip_view_left = origin.x + free_left_content + CHIP_GAP;
+    let chip_view_right = origin.x + free_right_content - CHIP_GAP;
+    let mut chips: Vec<ChipLayout<'_>> = Vec::new();
+    let mut previous_right = f32::NEG_INFINITY;
+    if chip_view_right > chip_view_left + 2.0 {
+        for marker in &visible {
+            let Some(start_time) = marker.start_time else {
+                continue;
+            };
+            let label = start_time.format_time();
+            let width = painter
+                .layout_no_wrap(label.clone(), chip_font.clone(), COLOR_LABEL)
+                .size()
+                .x
+                + CHIP_PADDING_X * 2.0;
+            let anchor = origin.x + marker.display_pos as f32 * stride + thumb_display * 0.5;
+            let left = place_chip(
+                anchor - width * 0.5,
+                width,
+                chip_view_left,
+                chip_view_right,
+                previous_right,
+            );
+            let rect = Rect::from_min_size(
+                Pos2::new(left, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
+                egui::vec2(width, CHIP_HEIGHT),
+            );
+            previous_right = rect.right();
+            chips.push(ChipLayout {
+                marker,
+                label,
+                rect,
+            });
+        }
+    }
 
-    for marker in &visible {
+    let day_font = label_font();
+    let folder_font = folder_font();
+    let folder_icon_font = folder_icon_font();
+    let mut last_top_right = f32::NEG_INFINITY;
+    let free_left_screen = origin.x + free_left_content + CHIP_GAP;
+    let free_right_screen = origin.x + free_right_content - CHIP_GAP;
+    for chip in &chips {
+        let marker = chip.marker;
         let photo_left = origin.x + marker.display_pos as f32 * stride;
         if marker.day_start
             && let Some(start_time) = marker.start_time
         {
-            painter.line_segment(
-                [
-                    Pos2::new(photo_left, ruler_top),
-                    Pos2::new(photo_left, ruler_bottom),
-                ],
-                Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(240, 170, 60, DAY_LINE_ALPHA),
-                ),
-            );
             let galley =
                 painter.layout_no_wrap(start_time.format_day(), day_font.clone(), COLOR_SECTION);
-            let x = (photo_left + 2.0).max(last_top_right + 4.0);
-            let y = ruler_top + (TOP_BAND_HEIGHT - galley.size().y) * 0.5;
-            let rect = Rect::from_min_size(Pos2::new(x, y), galley.size());
-            painter.galley(rect.min, galley, COLOR_SECTION);
-            if marker_clicked(ui, rect, "ruler-day", marker, tooltips) {
-                clicked = Some(marker.original_index);
+            let width = galley.size().x;
+            let x = (photo_left + 2.0)
+                .max(last_top_right + 4.0)
+                .max(free_left_screen);
+            if x + width <= free_right_screen {
+                let line_x = photo_left.max(free_left_screen);
+                painter.line_segment(
+                    [
+                        Pos2::new(line_x, ruler_top),
+                        Pos2::new(line_x, ruler_bottom),
+                    ],
+                    Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(240, 170, 60, DAY_LINE_ALPHA),
+                    ),
+                );
+                let y = ruler_top + (TOP_BAND_HEIGHT - galley.size().y) * 0.5;
+                let rect = Rect::from_min_size(Pos2::new(x, y), galley.size());
+                painter.galley(rect.min, galley, COLOR_SECTION);
+                if marker_clicked(ui, rect, "ruler-day", marker, tooltips) {
+                    clicked = Some(marker.original_index);
+                }
+                last_top_right = rect.right();
             }
-            last_top_right = rect.right();
         }
         if marker.folder_start
             && let Some(folder) = &marker.folder
@@ -119,8 +224,10 @@ pub(super) fn paint_timeline_ruler(
             let name_galley =
                 painter.layout_no_wrap(folder.clone(), folder_font.clone(), COLOR_LABEL);
             let total_width = icon_galley.size().x + 3.0 + name_galley.size().x;
-            let x = (photo_left + 2.0).max(last_top_right + 4.0);
-            if x + total_width <= view_right - 1.0 {
+            let x = (photo_left + 2.0)
+                .max(last_top_right + 4.0)
+                .max(free_left_screen);
+            if x + total_width <= free_right_screen {
                 let pill = Rect::from_min_max(
                     Pos2::new(x - 2.0, ruler_top + 0.5),
                     Pos2::new(x + total_width + 2.0, ruler_top + TOP_BAND_HEIGHT - 0.5),
@@ -146,38 +253,6 @@ pub(super) fn paint_timeline_ruler(
         }
     }
 
-    let chip_font = FontId::new(LABEL_FONT_SIZE, FontFamily::Proportional);
-    let mut chips: Vec<ChipLayout<'_>> = Vec::new();
-    let mut previous_right = f32::NEG_INFINITY;
-    for marker in &visible {
-        let Some(start_time) = marker.start_time else {
-            continue;
-        };
-        let label = start_time.format_time();
-        let width = painter
-            .layout_no_wrap(label.clone(), chip_font.clone(), COLOR_LABEL)
-            .size()
-            .x
-            + CHIP_PADDING_X * 2.0;
-        let anchor = origin.x + marker.display_pos as f32 * stride + thumb_display * 0.5;
-        let left = place_chip(
-            anchor - width * 0.5,
-            width,
-            view_left,
-            view_right,
-            previous_right,
-        );
-        let rect = Rect::from_min_size(
-            Pos2::new(left, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
-            egui::vec2(width, CHIP_HEIGHT),
-        );
-        previous_right = rect.right();
-        chips.push(ChipLayout {
-            marker,
-            label,
-            rect,
-        });
-    }
     for chip in chips {
         let response = ui.interact(
             chip.rect,
@@ -233,90 +308,411 @@ pub(super) fn paint_timeline_ruler(
         }
     }
 
-    if !upcoming.is_empty() {
-        let deck_font = FontId::new(LABEL_FONT_SIZE, FontFamily::Proportional);
-        let right = view_right - 2.0;
-        let labels: Vec<(&TimelineMarker, String, f32)> = upcoming
-            .iter()
-            .map(|marker| {
-                let label = stacked_label(marker);
-                let width = painter
-                    .layout_no_wrap(label.clone(), deck_font.clone(), COLOR_SECTION)
-                    .size()
-                    .x
-                    + CHIP_PADDING_X * 2.0;
-                (*marker, label, width)
-            })
-            .collect();
-        let nearest_left = right - labels[0].2;
-        let cards: Vec<ChipLayout<'_>> = labels
-            .into_iter()
-            .enumerate()
-            .map(|(index, (marker, label, width))| {
-                let left = nearest_left - index as f32 * DECK_OFFSET;
-                let rect = Rect::from_min_size(
-                    Pos2::new(left, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
-                    egui::vec2(width, CHIP_HEIGHT),
-                );
-                ChipLayout {
-                    marker,
-                    label,
-                    rect,
-                }
-            })
-            .collect();
-        let deck_rect = cards
-            .iter()
-            .fold(cards[0].rect, |acc, card| acc.union(card.rect))
-            .intersect(view_rect);
-        let response = ui.interact(
-            deck_rect,
-            ui.scope_id()
-                .with(("ruler-deck", cards[0].marker.original_index)),
-            egui::Sense::click(),
+    if let Some(index) = paint_deck(
+        ui,
+        &painter,
+        view_left,
+        view_right,
+        ruler_top,
+        view_rect,
+        &left_stack,
+        DeckSide::Left,
+        &timeline.eligible_originals,
+        current,
+        tooltips,
+    ) {
+        clicked = Some(index);
+    }
+    if let Some(index) = paint_deck(
+        ui,
+        &painter,
+        view_left,
+        view_right,
+        ruler_top,
+        view_rect,
+        &right_stack,
+        DeckSide::Right,
+        &timeline.eligible_originals,
+        current,
+        tooltips,
+    ) {
+        clicked = Some(index);
+    }
+    clicked
+}
+
+#[derive(Clone, Copy)]
+enum DeckSide {
+    Left,
+    Right,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_deck(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    view_left: f32,
+    view_right: f32,
+    ruler_top: f32,
+    view_rect: Rect,
+    markers: &[&TimelineMarker],
+    side: DeckSide,
+    eligible_originals: &[usize],
+    current: usize,
+    tooltips: bool,
+) -> Option<usize> {
+    if markers.is_empty() {
+        return None;
+    }
+    let deck_font = label_font();
+    let total_width = markers
+        .iter()
+        .map(|marker| stacked_column_width(painter, marker))
+        .sum::<f32>()
+        + STACK_GAP * (markers.len() - 1) as f32;
+    let start_left = match side {
+        DeckSide::Left => view_left + DECK_MARGIN,
+        DeckSide::Right => view_right - DECK_MARGIN - total_width,
+    };
+    let mut cursor = start_left;
+    let mut columns = Vec::with_capacity(markers.len());
+    for marker in markers {
+        let width = stacked_column_width(painter, marker);
+        let rect = Rect::from_min_size(
+            Pos2::new(cursor, ruler_top),
+            egui::vec2(width, RULER_HEIGHT),
         );
-        let hovered_index = response
-            .hover_pos()
-            .and_then(|pointer| cards.iter().position(|card| card.rect.contains(pointer)));
-        if hovered_index.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        for card in cards.iter().rev() {
-            painter.rect_filled(card.rect, egui::CornerRadius::ZERO, COLOR_SURFACE_DARK);
-            painter.rect_stroke(
-                card.rect,
-                egui::CornerRadius::ZERO,
-                Stroke::new(1.0, COLOR_BORDER),
-                egui::StrokeKind::Inside,
+        let chip_rect = Rect::from_min_size(
+            Pos2::new(cursor, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
+            egui::vec2(width, CHIP_HEIGHT),
+        );
+        columns.push(DeckColumn {
+            marker,
+            time_label: stacked_time_label(marker),
+            rect,
+            chip_rect,
+        });
+        cursor += width + STACK_GAP;
+    }
+    let deck_rect = columns
+        .iter()
+        .fold(columns[0].rect, |acc, column| acc.union(column.rect))
+        .intersect(view_rect);
+    let side_key = match side {
+        DeckSide::Left => "ruler-deck-left",
+        DeckSide::Right => "ruler-deck-right",
+    };
+    let response = ui.interact(
+        deck_rect,
+        ui.scope_id()
+            .with((side_key, columns[0].marker.original_index)),
+        egui::Sense::click(),
+    );
+    let hovered_index = response.hover_pos().and_then(|pointer| {
+        columns
+            .iter()
+            .position(|column| column.rect.contains(pointer))
+    });
+    if hovered_index.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    for column in &columns {
+        let marker = column.marker;
+        if let Some(day) = stacked_day_label(marker) {
+            painter.line_segment(
+                [
+                    Pos2::new(column.rect.left(), ruler_top),
+                    Pos2::new(column.rect.left(), ruler_top + RULER_HEIGHT),
+                ],
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(240, 170, 60, DAY_LINE_ALPHA),
+                ),
             );
-            let card_clip = card.rect.intersect(view_rect);
-            painter.with_clip_rect(card_clip).text(
-                Pos2::new(card.rect.left() + CHIP_PADDING_X, card.rect.center().y),
+            painter.text(
+                Pos2::new(column.rect.left() + 2.0, ruler_top + TOP_BAND_HEIGHT * 0.5),
                 Align2::LEFT_CENTER,
-                &card.label,
-                deck_font.clone(),
+                day,
+                label_font(),
+                COLOR_SECTION,
+            );
+        }
+        if let Some(folder) = stacked_folder_label(marker) {
+            let day_width = stacked_day_label(marker)
+                .map(|day| {
+                    painter
+                        .layout_no_wrap(day, label_font(), COLOR_SECTION)
+                        .size()
+                        .x
+                })
+                .unwrap_or(0.0);
+            let x = if day_width > 0.0 {
+                column.rect.left() + 2.0 + day_width + 6.0
+            } else {
+                column.rect.left() + 2.0
+            };
+            let icon_galley =
+                painter.layout_no_wrap(ICON_FOLDER.to_string(), folder_icon_font(), COLOR_MUTED);
+            let name_galley =
+                painter.layout_no_wrap(folder.to_string(), folder_font(), COLOR_LABEL);
+            let icon_width = icon_galley.size().x;
+            let icon_height = icon_galley.size().y;
+            let name_height = name_galley.size().y;
+            let content_width = icon_width + 3.0 + name_galley.size().x;
+            let pill = Rect::from_min_max(
+                Pos2::new(x - 2.0, ruler_top + 0.5),
+                Pos2::new(x + content_width + 2.0, ruler_top + TOP_BAND_HEIGHT - 0.5),
+            );
+            painter.rect_filled(
+                pill,
+                egui::CornerRadius::ZERO,
+                Color32::from_rgb(42, 46, 51),
+            );
+            let center_y = pill.center().y;
+            painter.galley(
+                Pos2::new(x, center_y - icon_height * 0.5),
+                icon_galley,
+                COLOR_MUTED,
+            );
+            painter.galley(
+                Pos2::new(x + icon_width + 3.0, center_y - name_height * 0.5),
+                name_galley,
                 COLOR_LABEL,
             );
         }
-        let response = if tooltips && let Some(index) = hovered_index {
-            let marker = cards[index].marker;
-            response.on_hover_ui(|ui| {
-                ui.label(marker_tooltip(marker));
-            })
+        let is_current = burst_is_current(marker, eligible_originals, current);
+        let fill = if is_current {
+            Color32::from_rgb(56, 61, 68)
         } else {
-            response
+            COLOR_SURFACE_DARK
         };
-        if response.clicked() {
-            let target = response
-                .interact_pointer_pos()
-                .and_then(|pointer| cards.iter().position(|card| card.rect.contains(pointer)))
-                .or(hovered_index)
-                .unwrap_or(0);
-            clicked = Some(cards[target].marker.original_index);
+        let (stroke_color, stroke_width) = if is_current {
+            (COLOR_ACCENT, 1.5)
+        } else {
+            (COLOR_BORDER, 1.0)
+        };
+        painter.rect_filled(column.chip_rect, egui::CornerRadius::ZERO, fill);
+        painter.rect_stroke(
+            column.chip_rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(stroke_width, stroke_color),
+            egui::StrokeKind::Inside,
+        );
+        let text_color = if is_current {
+            COLOR_SECTION
+        } else {
+            COLOR_LABEL
+        };
+        painter.text(
+            column.chip_rect.center(),
+            Align2::CENTER_CENTER,
+            &column.time_label,
+            deck_font.clone(),
+            text_color,
+        );
+    }
+    let response = if tooltips && let Some(index) = hovered_index {
+        let marker = columns[index].marker;
+        response.on_hover_ui(|ui| {
+            ui.label(marker_tooltip(marker));
+        })
+    } else {
+        response
+    };
+    if response.clicked()
+        && let Some(pointer) = response.interact_pointer_pos()
+        && let Some(target) = columns
+            .iter()
+            .position(|column| column.rect.contains(pointer))
+    {
+        return Some(columns[target].marker.original_index);
+    }
+    None
+}
+
+fn compute_side_stack<'a>(
+    markers: &'a [TimelineMarker],
+    side: DeckSide,
+    view_min: f32,
+    view_max: f32,
+    stride: f32,
+    thumb_display: f32,
+    measure: &impl Fn(&TimelineMarker) -> (f32, f32),
+) -> Vec<&'a TimelineMarker> {
+    let anchor = |marker: &TimelineMarker| marker.display_pos as f32 * stride + thumb_display * 0.5;
+    let window = MAX_STACKED_MOMENTS as f32 * MAX_CHIP_WIDTH + STACK_WINDOW_EXTRA;
+    let (edge_u, candidates_slice) = match side {
+        DeckSide::Left => {
+            let end = markers.partition_point(|marker| anchor(marker) <= view_min + window);
+            let start = end.saturating_sub(CANDIDATE_LIMIT);
+            (view_min + DECK_MARGIN, &markers[start..end])
+        }
+        DeckSide::Right => {
+            let start = markers.partition_point(|marker| anchor(marker) < view_max - window);
+            let end = (start + CANDIDATE_LIMIT).min(markers.len());
+            (-view_max + DECK_MARGIN, &markers[start..end])
+        }
+    };
+    let mut candidates: Vec<StackCandidate<'_>> = candidates_slice
+        .iter()
+        .map(|marker| {
+            let (aligned_width, stacked_width) = measure(marker);
+            let x = anchor(marker);
+            let u_anchor = match side {
+                DeckSide::Left => x,
+                DeckSide::Right => -x,
+            };
+            StackCandidate {
+                marker,
+                aligned_left_u: u_anchor - aligned_width * 0.5,
+                stacked_width,
+                u_anchor,
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.u_anchor.total_cmp(&b.u_anchor));
+
+    let mut colliding = 0usize;
+    for candidate in &candidates {
+        let boundary_u = if colliding == 0 {
+            edge_u
+        } else {
+            let first = colliding.saturating_sub(MAX_STACKED_MOMENTS);
+            let existing = &candidates[first..colliding];
+            let total_width = existing
+                .iter()
+                .map(|candidate| candidate.stacked_width)
+                .sum::<f32>()
+                + STACK_GAP * (existing.len() - 1) as f32;
+            edge_u + total_width
+        };
+        if candidate.aligned_left_u <= boundary_u {
+            colliding += 1;
+        } else {
+            break;
         }
     }
+    if colliding == 0 {
+        return Vec::new();
+    }
+    let first = colliding.saturating_sub(MAX_STACKED_MOMENTS);
+    let mut members: Vec<&TimelineMarker> = candidates[first..colliding]
+        .iter()
+        .map(|candidate| candidate.marker)
+        .collect();
+    members.reverse();
+    members
+}
 
-    clicked
+fn stack_inner_edge(
+    side: DeckSide,
+    members: &[&TimelineMarker],
+    view_min: f32,
+    view_max: f32,
+    measure: &impl Fn(&TimelineMarker) -> (f32, f32),
+) -> Option<f32> {
+    if members.is_empty() {
+        return None;
+    }
+    let total_width = members.iter().map(|member| measure(member).1).sum::<f32>()
+        + STACK_GAP * (members.len() - 1) as f32;
+    Some(match side {
+        DeckSide::Left => view_min + DECK_MARGIN + total_width,
+        DeckSide::Right => view_max - DECK_MARGIN - total_width,
+    })
+}
+
+fn label_font() -> FontId {
+    FontId::new(LABEL_FONT_SIZE, FontFamily::Proportional)
+}
+
+fn folder_font() -> FontId {
+    FontId::new(FOLDER_FONT_SIZE, FontFamily::Proportional)
+}
+
+fn folder_icon_font() -> FontId {
+    FontId::new(FOLDER_ICON_SIZE, FontFamily::Name("icons".into()))
+}
+
+fn aligned_chip_width(painter: &egui::Painter, marker: &TimelineMarker, thumb_display: f32) -> f32 {
+    match marker.start_time {
+        Some(time) => {
+            painter
+                .layout_no_wrap(time.format_time(), label_font(), COLOR_LABEL)
+                .size()
+                .x
+                + CHIP_PADDING_X * 2.0
+        }
+        None => thumb_display,
+    }
+}
+
+fn stacked_time_label(marker: &TimelineMarker) -> String {
+    match marker.start_time {
+        Some(time) => time.format_time(),
+        None => marker
+            .folder
+            .clone()
+            .unwrap_or_else(|| format!("{} photos", marker.count)),
+    }
+}
+
+fn stacked_day_label(marker: &TimelineMarker) -> Option<String> {
+    marker
+        .day_start
+        .then(|| marker.start_time.map(|time| time.format_day()))
+        .flatten()
+}
+
+fn stacked_folder_label(marker: &TimelineMarker) -> Option<&str> {
+    marker
+        .folder_start
+        .then_some(marker.folder.as_deref())
+        .flatten()
+}
+
+fn stacked_top_width(painter: &egui::Painter, marker: &TimelineMarker) -> f32 {
+    let day_width = stacked_day_label(marker)
+        .map(|day| {
+            painter
+                .layout_no_wrap(day, label_font(), COLOR_SECTION)
+                .size()
+                .x
+        })
+        .unwrap_or(0.0);
+    let folder_width = stacked_folder_label(marker)
+        .map(|folder| {
+            painter
+                .layout_no_wrap(ICON_FOLDER.to_string(), folder_icon_font(), COLOR_MUTED)
+                .size()
+                .x
+                + 3.0
+                + painter
+                    .layout_no_wrap(folder.to_string(), folder_font(), COLOR_LABEL)
+                    .size()
+                    .x
+        })
+        .unwrap_or(0.0);
+    let mut width = 0.0;
+    if day_width > 0.0 {
+        width += day_width;
+    }
+    if folder_width > 0.0 {
+        if width > 0.0 {
+            width += 6.0;
+        }
+        width += folder_width;
+    }
+    if width > 0.0 { width + 4.0 } else { width }
+}
+
+fn stacked_column_width(painter: &egui::Painter, marker: &TimelineMarker) -> f32 {
+    let time_width = painter
+        .layout_no_wrap(stacked_time_label(marker), label_font(), COLOR_LABEL)
+        .size()
+        .x
+        + CHIP_PADDING_X * 2.0;
+    time_width.max(stacked_top_width(painter, marker))
 }
 
 fn marker_intersects_viewport(
@@ -350,17 +746,6 @@ fn burst_is_current(marker: &TimelineMarker, originals: &[usize], current: usize
     originals
         .get(marker.burst_range.clone())
         .is_some_and(|members| members.binary_search(&current).is_ok())
-}
-
-fn stacked_label(marker: &TimelineMarker) -> String {
-    match (marker.start_time, marker.day_start) {
-        (Some(time), true) => format!("{} · {}", time.format_day(), time.format_time()),
-        (Some(time), false) => time.format_time(),
-        (None, _) => marker
-            .folder
-            .clone()
-            .unwrap_or_else(|| format!("{} photos", marker.count)),
-    }
 }
 
 fn marker_tooltip(marker: &TimelineMarker) -> String {
@@ -418,5 +803,93 @@ mod tests {
         assert_eq!(next, 143.0);
         let clamped = place_chip(280.0, 40.0, 0.0, 300.0, f32::NEG_INFINITY);
         assert_eq!(clamped, 258.0);
+    }
+
+    fn marker(display_pos: usize) -> TimelineMarker {
+        TimelineMarker {
+            display_pos,
+            original_index: display_pos,
+            burst_range: 0..1,
+            start_time: Some(
+                crate::domain::timeline::PhotoTime::new(2026, 11, 6, 9, 0, 0).unwrap(),
+            ),
+            end_time: None,
+            day_start: false,
+            folder_start: false,
+            folder: None,
+            count: 1,
+        }
+    }
+
+    fn measure_fixed(_: &TimelineMarker) -> (f32, f32) {
+        (40.0, 40.0)
+    }
+
+    #[test]
+    fn left_stack_keeps_the_three_nearest_previous_moments_in_order() {
+        let markers: Vec<TimelineMarker> = (0..=6).map(marker).collect();
+        let stack = compute_side_stack(
+            &markers,
+            DeckSide::Left,
+            0.0,
+            1000.0,
+            36.0,
+            32.0,
+            &measure_fixed,
+        );
+        let positions: Vec<usize> = stack.iter().map(|m| m.display_pos).collect();
+        assert_eq!(positions, vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn right_stack_keeps_the_three_nearest_upcoming_moments_in_order() {
+        let markers: Vec<TimelineMarker> = (10..=17).map(marker).collect();
+        let stack = compute_side_stack(
+            &markers,
+            DeckSide::Right,
+            0.0,
+            600.0,
+            36.0,
+            32.0,
+            &measure_fixed,
+        );
+        let positions: Vec<usize> = stack.iter().map(|m| m.display_pos).collect();
+        assert_eq!(positions, vec![13, 14, 15]);
+    }
+
+    #[test]
+    fn stacked_burst_stays_pinned_until_the_next_burst_joins_it() {
+        let markers = vec![marker(0), marker(32)];
+        let at_scroll = compute_side_stack(
+            &markers,
+            DeckSide::Left,
+            400.0,
+            780.0,
+            36.0,
+            32.0,
+            &measure_fixed,
+        );
+        let positions: Vec<usize> = at_scroll.iter().map(|m| m.display_pos).collect();
+        assert_eq!(positions, vec![0]);
+
+        let next_burst = compute_side_stack(
+            &markers,
+            DeckSide::Left,
+            1130.0,
+            1510.0,
+            36.0,
+            32.0,
+            &measure_fixed,
+        );
+        let positions: Vec<usize> = next_burst.iter().map(|m| m.display_pos).collect();
+        assert_eq!(positions, vec![32, 0]);
+    }
+
+    #[test]
+    fn date_and_time_markers_keep_separate_labels() {
+        let mut day_marker = marker(0);
+        day_marker.day_start = true;
+        assert_eq!(stacked_day_label(&day_marker).as_deref(), Some("Nov 6"));
+        assert_eq!(stacked_time_label(&day_marker), "9am");
     }
 }

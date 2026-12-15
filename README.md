@@ -47,7 +47,7 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 - Resizable divider between the options panel and the preview, which remembers its last width.
 - Zoom up to 4× with trackpad pinch or Ctrl/Cmd + scroll, anchored under the pointer; pan by dragging or with two-finger trackpad scrolling, and press Space to reset.
 - Navigate between photos in the folder with a thumbnail strip.
-- A **temporal ruler** above the thumbnails marks days, subfolder changes, and photo bursts (a burst ends after a 10-minute gap, a day change, or a subfolder change). Upcoming bursts are stacked at the right edge, and clicking any marker jumps to its first photo.
+- A **temporal ruler** above the thumbnails marks days, subfolder changes, and photo bursts (a burst ends after a 10-minute gap, a day change, or a subfolder change), with dates in their own lane above the time chips. Up to three upcoming bursts sit side by side at the right edge and three previous bursts at the left edge, ordered from nearest to farthest; clicking any marker jumps to its first photo.
 - **Procedure pipeline**: Compression, Watermark, and Filter favorites live in a single chain of removable, toggleable procedures. Compression and Watermark are present by default, and procedures can be added back from **Add process**. Procedures with settings can be collapsed into a compact summary by clicking their header, and their collapsed state is remembered between sessions.
 - **Favorites**: mark photos with `M` or the thumbnail marker. **Filter favorites** appears automatically in the pipeline when marking a favorite, exports only favorite photos, updates the batch statistics, and dims non-favorite photos in the preview.
 - Estimated final size and total savings before exporting.

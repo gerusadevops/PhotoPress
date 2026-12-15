@@ -181,6 +181,7 @@ pub struct RenderedPreview {
     pub original_height: u32,
     pub estimated_bytes: Option<u64>,
     pub original_bytes: Option<u64>,
+    pub captured_at: Option<PhotoTime>,
 }
 
 pub struct PreviewResult {
@@ -253,12 +254,14 @@ fn render_preview(
         rendered.as_raw(),
     );
     let original_bytes = std::fs::metadata(&request.path).ok().map(|meta| meta.len());
+    let captured_at = timestamps::read_photo_time(&request.path);
     Ok(RenderedPreview {
         color,
         original_width: source.original_width,
         original_height: source.original_height,
         estimated_bytes,
         original_bytes,
+        captured_at,
     })
 }
 

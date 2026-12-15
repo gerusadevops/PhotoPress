@@ -18,6 +18,7 @@ pub struct Preview {
     pub original_width: u32,
     pub original_height: u32,
     pub original_bytes: Option<u64>,
+    pub captured_at: Option<PhotoTime>,
     pub base_exif_mode: ExifMode,
     pub options: Options,
     pub watermark_path: Option<PathBuf>,

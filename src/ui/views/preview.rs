@@ -8,6 +8,7 @@ use super::timeline_ruler::{RULER_GAP, RULER_HEIGHT, paint_timeline_ruler};
 use crate::domain::options::validate_subfolder;
 use crate::domain::timeline::{BURST_GAP_SECONDS, PhotoTime, TimelineEntry, detect_bursts};
 use crate::ui::app::PhotoPressApp;
+use crate::ui::format::format_bytes;
 use crate::ui::state::{
     Preview, PreviewList, PreviewRequestKey, PreviewScanKey, ThumbState, TimelineCache,
     TimelineCacheKey, TimelineMarker, TimelineSnapshot, step_index,
@@ -271,6 +272,7 @@ impl PhotoPressApp {
                         original_width: rendered.original_width,
                         original_height: rendered.original_height,
                         original_bytes: rendered.original_bytes,
+                        captured_at: rendered.captured_at,
                         base_exif_mode: result.exif_mode,
                         options: result.options,
                         watermark_path: result.watermark_path,
@@ -922,9 +924,15 @@ impl PhotoPressApp {
                                 });
                             }
 
+                            let details = preview_details(
+                                &preview.path,
+                                preview.captured_at,
+                                preview.original_bytes,
+                            );
                             footer = Some(format!(
-                                "{} — preview scaled down — zoom {:.0}%",
+                                "{} — {} — preview scaled down — zoom {:.0}%",
                                 preview.path.display(),
+                                details,
                                 preview.zoom * 100.0,
                             ));
                         }
@@ -988,10 +996,31 @@ impl PhotoPressApp {
                 if let Some(text) = footer {
                     let spacer = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(0.0);
                     ui.add_space(spacer);
-                    ui.label(RichText::new(text).weak());
+                    ui.label(RichText::new(text).weak().small());
                 }
             });
     }
+}
+
+fn preview_details(
+    path: &Path,
+    captured_at: Option<PhotoTime>,
+    original_bytes: Option<u64>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(time) = captured_at {
+        parts.push(format!("{}, {}", time.format_date(), time.format_time()));
+    }
+    if let Some(bytes) = original_bytes {
+        parts.push(format_bytes(bytes));
+    }
+    let format = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| "JPG".to_string());
+    parts.push(format);
+    parts.join(" · ")
 }
 
 fn build_timeline_snapshot(
@@ -1186,18 +1215,33 @@ fn auto_prefetch_plan(len: usize, progress: impl Fn(usize) -> ThumbProgress) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use eframe::egui;
 
     use super::{
         ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, build_timeline_snapshot,
         clamp_preview_pan, favorite_counter, favorite_toggle_pressed, next_favorite_index,
-        order_center_out, scroll_preview_pan, space_reset_pressed, visible_thumbnail_indices,
-        visible_thumbnail_range, zoom_preview_around,
+        order_center_out, preview_details, scroll_preview_pan, space_reset_pressed,
+        visible_thumbnail_indices, visible_thumbnail_range, zoom_preview_around,
     };
     use crate::domain::timeline::PhotoTime;
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn preview_details_formats_date_size_and_format() {
+        let time = PhotoTime::new(2026, 11, 6, 9, 20, 30).unwrap();
+        assert_eq!(
+            preview_details(Path::new("/photos/photo.JPEG"), Some(time), Some(1536)),
+            "Nov 6, 2026, 9:20 am · 1.5 KB · JPEG"
+        );
+        assert_eq!(
+            preview_details(Path::new("/photos/photo.jpg"), None, None),
+            "JPG"
+        );
     }
 
     #[test]
