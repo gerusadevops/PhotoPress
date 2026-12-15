@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use eframe::egui::TextureHandle;
+use eframe::egui::{TextureHandle, Vec2};
 use image::DynamicImage;
 
 use crate::app::batch::BatchEvent;
@@ -22,6 +22,10 @@ pub struct Preview {
     pub watermark_path: Option<PathBuf>,
     pub estimated_bytes: Option<u64>,
     pub texture: TextureHandle,
+    /// Zoom relative to the fit-to-viewport scale (1.0 = fit).
+    pub zoom: f32,
+    /// Pan offset in points from the centered position.
+    pub pan: Vec2,
 }
 
 pub struct PreviewList {

@@ -44,6 +44,7 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 ### 👁️ Preview
 
 - Real-time preview of the result as you change settings.
+- Zoom up to 4× with trackpad pinch or Ctrl/Cmd + scroll, anchored under the pointer; pan by dragging or with two-finger trackpad scrolling, and press Space to reset.
 - Navigate between photos in the folder with a thumbnail strip.
 - Estimated final size and total savings before exporting.
 

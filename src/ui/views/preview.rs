@@ -17,12 +17,20 @@ const THUMB_DISPLAY: f32 = 32.0;
 const THUMB_GAP: f32 = 4.0;
 const THUMB_STRIP_HEIGHT: f32 = 44.0;
 const THUMB_IDLE_DELAY: Duration = Duration::from_millis(100);
+const PREVIEW_MIN_ZOOM: f32 = 1.0;
+const PREVIEW_MAX_ZOOM: f32 = 4.0;
 
 impl PhotoPressApp {
     pub(crate) fn update_preview(&mut self, ctx: &egui::Context) {
         let key_step = arrow_navigation_delta(ctx);
         if key_step != 0 {
             self.step_preview(ctx, key_step);
+        }
+        if space_reset_pressed(ctx)
+            && let Some(preview) = self.preview.as_mut()
+        {
+            preview.zoom = PREVIEW_MIN_ZOOM;
+            preview.pan = egui::Vec2::ZERO;
         }
         if validate_subfolder(&self.options.output.subfolder).is_err() {
             self.preview = None;
@@ -204,6 +212,8 @@ impl PhotoPressApp {
                         watermark_path,
                         estimated_bytes,
                         texture,
+                        zoom: 1.0,
+                        pan: egui::Vec2::ZERO,
                     });
                     self.preview_error = None;
                     if let Some(list) = self.preview_list.as_mut() {
@@ -514,14 +524,86 @@ impl PhotoPressApp {
                 let max_height = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(80.0);
                 let mut footer: Option<String> = None;
 
-                if let Some(preview) = self.current_preview() {
-                    let texture_size = preview.texture.resolution_vec2();
-                    // Fill the container while keeping the photo's aspect ratio.
-                    let scale = (max_width / texture_size.x).min(max_height / texture_size.y);
-                    ui.add(
-                        egui::Image::new(&preview.texture).fit_to_exact_size(texture_size * scale),
+                if self.current_preview().is_some() {
+                    let (viewport_rect, response) = ui.allocate_exact_size(
+                        egui::vec2(max_width, max_height),
+                        egui::Sense::click_and_drag(),
                     );
-                    footer = Some(format!("{} — preview scaled down", preview.path.display()));
+                    let latest_pointer = ui.ctx().pointer_latest_pos();
+                    let pointer_in_view = latest_pointer.filter(|pos| viewport_rect.contains(*pos));
+                    let zoom_delta = ui.input(|input| input.zoom_delta());
+                    let scroll_delta = ui.input(|input| input.smooth_scroll_delta());
+                    let drag_delta = response.drag_delta();
+
+                    if let Some(preview) = self.preview.as_mut() {
+                        let texture_size = preview.texture.resolution_vec2();
+                        if texture_size.x > 0.0 && texture_size.y > 0.0 {
+                            // Fit the photo inside the viewport while keeping its aspect ratio.
+                            let scale =
+                                (max_width / texture_size.x).min(max_height / texture_size.y);
+                            let fitted_size = texture_size * scale;
+
+                            if response.dragged_by(egui::PointerButton::Primary) {
+                                preview.pan += drag_delta;
+                            }
+                            if pointer_in_view.is_some()
+                                && let Some(pan) = scroll_preview_pan(
+                                    preview.zoom,
+                                    preview.pan,
+                                    scroll_delta,
+                                    viewport_rect.size(),
+                                    fitted_size,
+                                )
+                            {
+                                preview.pan = pan;
+                                ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+                            }
+                            let zoom_allowed =
+                                latest_pointer.is_none_or(|pos| viewport_rect.contains(pos));
+                            if zoom_allowed && (zoom_delta - 1.0).abs() > f32::EPSILON {
+                                let anchor = pointer_in_view.unwrap_or(viewport_rect.center());
+                                zoom_preview_around(
+                                    &mut preview.zoom,
+                                    &mut preview.pan,
+                                    zoom_delta,
+                                    anchor,
+                                    viewport_rect,
+                                    fitted_size,
+                                );
+                            }
+
+                            let scaled_size = fitted_size * preview.zoom;
+                            preview.pan =
+                                clamp_preview_pan(preview.pan, viewport_rect.size(), scaled_size);
+                            let image_rect = egui::Rect::from_center_size(
+                                viewport_rect.center() + preview.pan,
+                                scaled_size,
+                            );
+                            ui.painter().with_clip_rect(viewport_rect).image(
+                                preview.texture.id(),
+                                image_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+
+                            if pointer_in_view.is_some() && preview.zoom > PREVIEW_MIN_ZOOM {
+                                ui.ctx().set_cursor_icon(if response.dragged() {
+                                    egui::CursorIcon::Grabbing
+                                } else {
+                                    egui::CursorIcon::Grab
+                                });
+                            }
+
+                            footer = Some(format!(
+                                "{} — preview scaled down — zoom {:.0}%",
+                                preview.path.display(),
+                                preview.zoom * 100.0
+                            ));
+                        }
+                    }
                 } else if let Some(list) = self
                     .preview_list
                     .as_ref()
@@ -532,11 +614,25 @@ impl PhotoPressApp {
                         let mut shown_thumbnail = false;
                         if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
                         {
+                            let (viewport_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(max_width, max_height),
+                                egui::Sense::hover(),
+                            );
                             let texture_size = texture.resolution_vec2();
                             let scale =
                                 (max_width / texture_size.x).min(max_height / texture_size.y);
-                            ui.add(
-                                egui::Image::new(texture).fit_to_exact_size(texture_size * scale),
+                            let image_rect = egui::Rect::from_center_size(
+                                viewport_rect.center(),
+                                texture_size * scale,
+                            );
+                            ui.painter().with_clip_rect(viewport_rect).image(
+                                texture.id(),
+                                image_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
                             );
                             shown_thumbnail = true;
                         }
@@ -569,6 +665,54 @@ impl PhotoPressApp {
                 }
             });
     }
+}
+
+/// Keeps the image centered along any axis where it fits, and prevents the
+/// edges from leaving gaps inside the viewport when zoomed in.
+fn clamp_preview_pan(
+    pan: egui::Vec2,
+    viewport_size: egui::Vec2,
+    scaled_size: egui::Vec2,
+) -> egui::Vec2 {
+    let max = ((scaled_size - viewport_size) * 0.5).max(egui::Vec2::ZERO);
+    egui::vec2(pan.x.clamp(-max.x, max.x), pan.y.clamp(-max.y, max.y))
+}
+
+/// Pans the zoomed image following a trackpad two-finger scroll. Returns
+/// `None` when the image is fitted and there is nothing to pan.
+fn scroll_preview_pan(
+    zoom: f32,
+    pan: egui::Vec2,
+    scroll_delta: egui::Vec2,
+    viewport_size: egui::Vec2,
+    fitted_size: egui::Vec2,
+) -> Option<egui::Vec2> {
+    if zoom <= PREVIEW_MIN_ZOOM || scroll_delta == egui::Vec2::ZERO {
+        return None;
+    }
+    Some(clamp_preview_pan(
+        pan + scroll_delta,
+        viewport_size,
+        fitted_size * zoom,
+    ))
+}
+
+/// Applies a zoom factor while keeping the content under `anchor` fixed.
+fn zoom_preview_around(
+    zoom: &mut f32,
+    pan: &mut egui::Vec2,
+    factor: f32,
+    anchor: egui::Pos2,
+    viewport_rect: egui::Rect,
+    fitted_size: egui::Vec2,
+) {
+    let old_zoom = *zoom;
+    let new_zoom = (old_zoom * factor).clamp(PREVIEW_MIN_ZOOM, PREVIEW_MAX_ZOOM);
+    let anchor_offset = anchor - viewport_rect.center();
+    let ratio = new_zoom / old_zoom;
+    let anchored = anchor_offset - (anchor_offset - *pan) * ratio;
+    *zoom = new_zoom;
+    *pan = clamp_preview_pan(anchored, viewport_rect.size(), fitted_size * new_zoom);
 }
 
 /// Orders visible items from the viewport center outwards.
@@ -636,7 +780,56 @@ fn auto_prefetch_plan(len: usize, progress: impl Fn(usize) -> ThumbProgress) -> 
 mod tests {
     use eframe::egui;
 
-    use super::{ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, order_center_out};
+    use super::{
+        ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, clamp_preview_pan,
+        order_center_out, scroll_preview_pan, space_reset_pressed, zoom_preview_around,
+    };
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn zoom_preview_keeps_pointer_anchored_and_respects_limits() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let fitted = egui::vec2(800.0, 400.0);
+        let anchor = egui::pos2(600.0, 300.0);
+        let mut zoom = 1.0;
+        let mut pan = egui::Vec2::ZERO;
+
+        zoom_preview_around(&mut zoom, &mut pan, 2.0, anchor, viewport, fitted);
+        assert!(approx(zoom, 2.0));
+        assert!(approx(pan.x, -200.0));
+        assert!(approx(pan.y, 0.0));
+        let before = (anchor - viewport.center()) / fitted;
+        let after = (anchor - (viewport.center() + pan)) / (fitted * zoom);
+        assert!(approx(before.x, after.x));
+        assert!(approx(before.y, after.y));
+
+        zoom_preview_around(&mut zoom, &mut pan, 10.0, anchor, viewport, fitted);
+        assert!(approx(zoom, 4.0));
+        assert!(pan.x.abs() <= 1200.0 + 1e-3);
+        assert!(pan.y.abs() <= 500.0 + 1e-3);
+
+        zoom_preview_around(&mut zoom, &mut pan, 0.01, anchor, viewport, fitted);
+        assert!(approx(zoom, 1.0));
+        assert_eq!(pan, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn clamp_preview_pan_centers_fitted_image_and_bounds_zoomed_image() {
+        let viewport = egui::vec2(800.0, 600.0);
+
+        let fitted = clamp_preview_pan(egui::vec2(50.0, -50.0), viewport, egui::vec2(800.0, 400.0));
+        assert_eq!(fitted, egui::Vec2::ZERO);
+
+        let zoomed = clamp_preview_pan(
+            egui::vec2(2000.0, -2000.0),
+            viewport,
+            egui::vec2(1600.0, 1200.0),
+        );
+        assert_eq!(zoomed, egui::vec2(400.0, -300.0));
+    }
 
     #[test]
     fn center_out_order_loads_center_items_first() {
@@ -678,6 +871,65 @@ mod tests {
     }
 
     #[test]
+    fn scroll_pans_only_when_zoomed_and_follows_scroll_direction() {
+        let viewport = egui::vec2(800.0, 600.0);
+        let fitted = egui::vec2(800.0, 400.0);
+
+        assert_eq!(
+            scroll_preview_pan(
+                1.0,
+                egui::Vec2::ZERO,
+                egui::vec2(30.0, -20.0),
+                viewport,
+                fitted
+            ),
+            None
+        );
+        assert_eq!(
+            scroll_preview_pan(2.0, egui::Vec2::ZERO, egui::Vec2::ZERO, viewport, fitted),
+            None
+        );
+        assert_eq!(
+            scroll_preview_pan(
+                2.0,
+                egui::Vec2::ZERO,
+                egui::vec2(30.0, -20.0),
+                viewport,
+                fitted
+            ),
+            Some(egui::vec2(30.0, -20.0))
+        );
+        assert_eq!(
+            scroll_preview_pan(
+                2.0,
+                egui::Vec2::ZERO,
+                egui::vec2(5000.0, -5000.0),
+                viewport,
+                fitted
+            ),
+            Some(egui::vec2(400.0, -100.0))
+        );
+    }
+
+    #[test]
+    fn space_key_requests_zoom_reset() {
+        let ctx = egui::Context::default();
+        let mut pressed = false;
+        let mut output = ctx.run_pass(arrow_input(egui::Key::Space), |ctx| {
+            pressed = space_reset_pressed(ctx);
+        });
+        output.textures_delta.clear();
+        assert!(pressed);
+
+        let mut pressed = true;
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            pressed = space_reset_pressed(ctx);
+        });
+        output.textures_delta.clear();
+        assert!(!pressed);
+    }
+
+    #[test]
     fn auto_prefetch_plan_loads_stride_8_then_4_then_last() {
         let mut states = vec![ThumbProgress::Pending; 20];
         states[..8].fill(ThumbProgress::Done);
@@ -705,6 +957,14 @@ mod tests {
         // Everything is loaded: wait for scroll.
         assert!(auto_prefetch_plan(20, |i| states[i]).is_empty());
     }
+}
+
+/// True when space is pressed and no text field has focus.
+fn space_reset_pressed(ctx: &egui::Context) -> bool {
+    if ctx.text_edit_focused() {
+        return false;
+    }
+    ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
 }
 
 /// Converts left/right arrow key presses (including key repeat) into a preview
