@@ -7,14 +7,23 @@ use crate::domain::options::validate_subfolder;
 use crate::ui::app::PhotoPressApp;
 use crate::ui::format::{estimate_folder_output, format_bytes, percent_change};
 use crate::ui::state::{Notice, Running};
-use crate::ui::theme::{COLOR_ACCENT, COLOR_ERROR, COLOR_ON_ACCENT, COLOR_SUCCESS, FONT_BODY};
+use crate::ui::theme::{
+    COLOR_ACCENT, COLOR_ERROR, COLOR_ON_ACCENT, COLOR_SUCCESS, COLOR_WARNING, FONT_BODY,
+};
 
 impl PhotoPressApp {
     pub(crate) fn can_process(&self) -> bool {
+        let has_favorites_to_export = !self.options.filter.filter_favorites_enabled
+            || self
+                .folder_stats
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|stats| stats.files > 0);
         self.source_dir.is_some()
             && self.options.has_work()
             && validate_subfolder(&self.options.output.subfolder).is_ok()
             && (!self.options.watermark.watermark_enabled || self.active_watermark().is_some())
+            && has_favorites_to_export
     }
 
     pub(crate) fn start_processing(&mut self) -> Result<(), String> {
@@ -36,7 +45,8 @@ impl PhotoPressApp {
             None
         };
 
-        let handle = AppController::start_batch(&source, &self.options, watermark)?;
+        let handle =
+            AppController::start_batch(&source, &self.options, watermark, &self.favorites)?;
 
         self.running = Some(Running {
             receiver: handle.receiver,
@@ -55,14 +65,16 @@ impl PhotoPressApp {
         let can_process = self.can_process();
         let running = self.running.is_some();
 
+        let filter_favorites = self.options.filter.filter_favorites_enabled;
         let stats_text = self
             .folder_stats
             .as_ref()
             .and_then(|result| result.as_ref().ok())
-            .filter(|stats| stats.files > 0)
+            .filter(|stats| stats.files > 0 || filter_favorites)
             .map(|stats| {
                 if let Some(report) = &self.report
                     && report.processed > 0
+                    && (!filter_favorites || report.total == stats.files)
                 {
                     let mut text = format!(
                         "{} files · {} → {}",
@@ -136,6 +148,19 @@ impl PhotoPressApp {
                 "{}/{}  {}",
                 running.done, running.total, running.current
             ));
+        }
+
+        if filter_favorites
+            && self
+                .folder_stats
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|stats| stats.files == 0)
+        {
+            ui.colored_label(
+                COLOR_WARNING,
+                "No favorite photos found in this folder. Mark photos with M or the thumbnail marker.",
+            );
         }
 
         if let Some(notice) = &self.notice {

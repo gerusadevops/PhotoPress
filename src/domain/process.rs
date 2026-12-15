@@ -5,35 +5,29 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessKind {
-    AutoEnhance,
-    Sharpen,
-    Denoise,
-    ColorProfile,
+    Compression,
+    Watermark,
+    FilterFavorites,
 }
 
 impl ProcessKind {
-    pub const ALL: [Self; 4] = [
-        Self::AutoEnhance,
-        Self::Sharpen,
-        Self::Denoise,
-        Self::ColorProfile,
-    ];
+    pub const ALL: [Self; 3] = [Self::Compression, Self::Watermark, Self::FilterFavorites];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::AutoEnhance => "Auto enhance",
-            Self::Sharpen => "Sharpen",
-            Self::Denoise => "Denoise",
-            Self::ColorProfile => "Color profile",
+            Self::Compression => "Compression",
+            Self::Watermark => "Watermark",
+            Self::FilterFavorites => "Filter favorites",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::AutoEnhance => "Balance exposure and contrast automatically.",
-            Self::Sharpen => "Apply a subtle sharpening pass.",
-            Self::Denoise => "Reduce high-ISO noise.",
-            Self::ColorProfile => "Convert to a target color profile.",
+            Self::Compression => "Re-encode JPEGs and optionally limit their longest side.",
+            Self::Watermark => "Draw a watermark on the exported photos.",
+            Self::FilterFavorites => {
+                "Export only the photos marked as favorites (press M or click the thumbnail marker)."
+            }
         }
     }
 }
@@ -86,6 +80,19 @@ impl ProcessQueue {
         }
     }
 
+    pub fn index_of(&self, kind: ProcessKind) -> Option<usize> {
+        self.items.iter().position(|item| item.kind == kind)
+    }
+
+    pub fn set_kind_enabled(&mut self, kind: ProcessKind, enabled: bool) -> bool {
+        if let Some(index) = self.index_of(kind) {
+            self.items[index].enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn remove(&mut self, index: usize) {
         if index < self.items.len() {
             self.items.remove(index);
@@ -100,20 +107,20 @@ mod tests {
     #[test]
     fn queue_ignores_duplicates_and_preserves_order() {
         let mut queue = ProcessQueue::default();
-        assert!(queue.push(ProcessKind::Sharpen));
-        assert!(!queue.push(ProcessKind::Sharpen));
-        assert!(queue.push(ProcessKind::Denoise));
+        assert!(queue.push(ProcessKind::Watermark));
+        assert!(!queue.push(ProcessKind::Watermark));
+        assert!(queue.push(ProcessKind::FilterFavorites));
 
         let kinds: Vec<ProcessKind> = queue.items().iter().map(|item| item.kind).collect();
-        assert_eq!(kinds, vec![ProcessKind::Sharpen, ProcessKind::Denoise]);
+        assert_eq!(kinds, vec![ProcessKind::Watermark, ProcessKind::FilterFavorites]);
         assert!(queue.items().iter().all(|item| item.enabled));
     }
 
     #[test]
     fn queued_processes_toggle_their_binary_state() {
         let mut queue = ProcessQueue::default();
-        queue.push(ProcessKind::AutoEnhance);
-        queue.push(ProcessKind::ColorProfile);
+        queue.push(ProcessKind::Compression);
+        queue.push(ProcessKind::Watermark);
 
         queue.set_enabled(1, false);
         assert!(queue.items()[0].enabled);
@@ -126,13 +133,23 @@ mod tests {
     #[test]
     fn removing_a_process_updates_the_queue() {
         let mut queue = ProcessQueue::default();
-        queue.push(ProcessKind::AutoEnhance);
-        queue.push(ProcessKind::Sharpen);
+        queue.push(ProcessKind::Compression);
+        queue.push(ProcessKind::Watermark);
 
         queue.remove(0);
         let kinds: Vec<ProcessKind> = queue.items().iter().map(|item| item.kind).collect();
-        assert_eq!(kinds, vec![ProcessKind::Sharpen]);
+        assert_eq!(kinds, vec![ProcessKind::Watermark]);
         queue.remove(10);
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn filter_favorites_can_be_queued_and_toggled_by_kind() {
+        let mut queue = ProcessQueue::default();
+        assert!(queue.push(ProcessKind::FilterFavorites));
+        assert_eq!(queue.index_of(ProcessKind::FilterFavorites), Some(0));
+        assert!(queue.set_kind_enabled(ProcessKind::FilterFavorites, false));
+        assert!(!queue.items()[0].enabled);
+        assert!(!queue.set_kind_enabled(ProcessKind::Compression, true));
     }
 }

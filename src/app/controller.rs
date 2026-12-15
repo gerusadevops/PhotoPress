@@ -10,6 +10,7 @@ use crate::app::batch::{self, BatchEvent};
 use crate::app::scan;
 use crate::domain::options::{Options, ValidatedOptions};
 use crate::domain::plan::Job;
+use crate::infra::favorites::Favorites;
 use crate::infra::library;
 use crate::infra::platform;
 use crate::infra::settings::Settings;
@@ -30,6 +31,7 @@ impl AppController {
         source: &Path,
         options: &Options,
         watermark: Option<Arc<RgbaImage>>,
+        favorites: &Favorites,
     ) -> Result<BatchHandle, String> {
         let validated = ValidatedOptions::from_ref(options)?;
         if !validated.has_work() {
@@ -38,10 +40,18 @@ impl AppController {
         if validated.watermark.watermark_enabled && watermark.is_none() {
             return Err("Choose a watermark image first.".to_string());
         }
-        let jobs = scan::collect_jobs(source, &validated)
+        let filter = validated
+            .filter
+            .filter_favorites_enabled
+            .then_some(favorites);
+        let jobs = scan::collect_jobs(source, &validated, filter)
             .map_err(|error| format!("Cannot read the folder: {error}"))?;
         if jobs.is_empty() {
-            return Err("No JPG files found in the selected folder.".to_string());
+            return Err(if validated.filter.filter_favorites_enabled {
+                "No favorite JPG files found in the selected folder.".to_string()
+            } else {
+                "No JPG files found in the selected folder.".to_string()
+            });
         }
 
         let total = jobs.len();
@@ -57,12 +67,16 @@ impl AppController {
         })
     }
 
-    pub fn folder_stats(source: &Path, options: &Options) -> Result<scan::FolderStats, String> {
-        scan::folder_stats(source, options)
+    pub fn folder_stats(
+        source: &Path,
+        options: &Options,
+        favorites: &Favorites,
+    ) -> Result<scan::FolderStats, String> {
+        scan::folder_stats(source, options, favorites)
     }
 
     pub fn collect_jobs(source: &Path, options: &Options) -> Result<Vec<Job>, String> {
-        scan::collect_jobs(source, options)
+        scan::collect_jobs(source, options, None)
             .map_err(|error| format!("Cannot read the folder: {error}"))
     }
 

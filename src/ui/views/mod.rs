@@ -1,5 +1,6 @@
 mod compression;
 mod export;
+mod filter;
 mod output;
 mod preview;
 mod processes;

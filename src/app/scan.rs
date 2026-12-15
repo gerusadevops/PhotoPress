@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::domain::options::{Naming, Options, validate_subfolder};
 use crate::domain::plan::Job;
+use crate::infra::favorites::Favorites;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FolderStats {
@@ -48,20 +49,30 @@ pub fn output_file_name(file_name: &OsStr, naming: Naming) -> OsString {
 
 /// Returns every JPG under `source` mapped to its destination inside the output
 /// subfolder. The output subfolder itself is never scanned, so repeated runs
-/// don't re-watermark their own output.
-pub fn collect_jobs(source: &Path, options: &Options) -> io::Result<Vec<Job>> {
+/// don't re-watermark their own output. When `favorites` is provided, only
+/// photos marked as favorites are collected.
+pub fn collect_jobs(
+    source: &Path,
+    options: &Options,
+    favorites: Option<&Favorites>,
+) -> io::Result<Vec<Job>> {
     let out_root = source.join(options.output.subfolder.trim());
     let mut jobs = Vec::new();
-    walk(source, source, &out_root, options, &mut jobs)?;
+    walk(source, source, &out_root, options, favorites, &mut jobs)?;
     jobs.sort_by(|a, b| a.input.cmp(&b.input));
     Ok(jobs)
 }
 
 /// Validates the output subfolder and scans `source`, returning a summary for
 /// the UI. Errors are already user-facing strings.
-pub fn folder_stats(source: &Path, options: &Options) -> Result<FolderStats, String> {
+pub fn folder_stats(
+    source: &Path,
+    options: &Options,
+    favorites: &Favorites,
+) -> Result<FolderStats, String> {
     validate_subfolder(&options.output.subfolder)?;
-    let jobs = collect_jobs(source, options)
+    let filter = options.filter.filter_favorites_enabled.then_some(favorites);
+    let jobs = collect_jobs(source, options, filter)
         .map_err(|error| format!("Cannot read the folder: {error}"))?;
     Ok(FolderStats {
         files: jobs.len(),
@@ -82,6 +93,7 @@ fn walk(
     dir: &Path,
     out_root: &Path,
     options: &Options,
+    favorites: Option<&Favorites>,
     jobs: &mut Vec<Job>,
 ) -> io::Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
@@ -96,9 +108,12 @@ fn walk(
                 continue;
             }
             if options.output.recursive {
-                walk(root, &path, out_root, options, jobs)?;
+                walk(root, &path, out_root, options, favorites, jobs)?;
             }
         } else if file_type.is_file() && is_jpeg(&path) {
+            if favorites.is_some_and(|favorites| !favorites.is_favorite(root, &path)) {
+                continue;
+            }
             let relative = match path.strip_prefix(root) {
                 Ok(relative) => relative,
                 Err(_) => continue,
@@ -158,7 +173,7 @@ mod tests {
     fn collects_recursively_and_skips_output_folder() {
         let dir = tree();
         let options = Options::default();
-        let jobs = collect_jobs(dir.path(), &options).unwrap();
+        let jobs = collect_jobs(dir.path(), &options, None).unwrap();
 
         let inputs: Vec<String> = jobs
             .iter()
@@ -186,7 +201,7 @@ mod tests {
         let dir = tree();
         let mut options = Options::default();
         options.output.naming = Naming::Suffix;
-        let jobs = collect_jobs(dir.path(), &options).unwrap();
+        let jobs = collect_jobs(dir.path(), &options, None).unwrap();
 
         let outputs: Vec<String> = jobs
             .iter()
@@ -214,7 +229,7 @@ mod tests {
         let dir = tree();
         let mut options = Options::default();
         options.output.recursive = false;
-        let jobs = collect_jobs(dir.path(), &options).unwrap();
+        let jobs = collect_jobs(dir.path(), &options, None).unwrap();
         assert_eq!(jobs.len(), 2);
     }
 
@@ -228,7 +243,7 @@ mod tests {
     #[test]
     fn total_bytes_sums_the_input_files() {
         let dir = tree();
-        let jobs = collect_jobs(dir.path(), &Options::default()).unwrap();
+        let jobs = collect_jobs(dir.path(), &Options::default(), None).unwrap();
         // write() stores 15 bytes per file and the tree has 4 real JPGs.
         assert_eq!(total_bytes(&jobs), 4 * 15);
     }
@@ -247,5 +262,46 @@ mod tests {
             output_file_name(OsStr::new("photo.jpg"), Naming::Prefix),
             OsString::from("wm_photo.jpg")
         );
+    }
+
+    #[test]
+    fn filter_favorites_limits_jobs_and_stats() {
+        let dir = tree();
+        let root = dir.path();
+        let mut favorites = Favorites::default();
+        favorites.toggle(root, &root.join("a.jpg"));
+        favorites.toggle(root, &root.join("nested/d.jpg"));
+
+        let mut options = Options::default();
+        options.filter.filter_favorites_enabled = true;
+
+        let stats = folder_stats(root, &options, &favorites).unwrap();
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.total_bytes, 2 * 15);
+
+        let jobs = collect_jobs(root, &options, Some(&favorites)).unwrap();
+        let inputs: Vec<String> = jobs
+            .iter()
+            .map(|job| {
+                job.input
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(inputs, vec!["a.jpg", "nested/d.jpg"]);
+    }
+
+    #[test]
+    fn disabled_filter_keeps_all_jobs() {
+        let dir = tree();
+        let root = dir.path();
+        let mut favorites = Favorites::default();
+        favorites.toggle(root, &root.join("a.jpg"));
+
+        let options = Options::default();
+        let stats = folder_stats(root, &options, &favorites).unwrap();
+        assert_eq!(stats.files, 4);
     }
 }

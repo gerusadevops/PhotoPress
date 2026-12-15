@@ -1,4 +1,5 @@
 mod compression;
+mod filter;
 mod output;
 mod watermark;
 
@@ -7,6 +8,7 @@ use std::ops::Deref;
 use serde::{Deserialize, Serialize};
 
 pub use compression::CompressionOptions;
+pub use filter::FilterOptions;
 pub use output::{ExifMode, Naming, OutputOptions, validate_subfolder};
 pub use watermark::{Position, SizeMode, WatermarkOptions, WatermarkSize};
 
@@ -22,6 +24,8 @@ pub struct Options {
     #[serde(flatten)]
     pub watermark: WatermarkOptions,
     #[serde(flatten)]
+    pub filter: FilterOptions,
+    #[serde(flatten)]
     pub output: OutputOptions,
 }
 
@@ -30,6 +34,7 @@ impl Default for Options {
         Self {
             compression: CompressionOptions::default(),
             watermark: WatermarkOptions::default(),
+            filter: FilterOptions::default(),
             output: OutputOptions::default(),
         }
     }
@@ -121,6 +126,7 @@ mod tests {
         assert!(!opts.compression.resize_enabled);
         assert_eq!(opts.compression.max_side_px, 2048);
         assert!(!opts.watermark.watermark_enabled);
+        assert!(!opts.filter.filter_favorites_enabled);
         assert_eq!(opts.output.subfolder, "watermarked");
         assert_eq!(opts.output.naming, Naming::Same);
         assert!(opts.output.recursive);
@@ -164,6 +170,9 @@ mod tests {
                 watermark_enabled: false,
                 ..WatermarkOptions::default()
             },
+            filter: FilterOptions {
+                filter_favorites_enabled: true,
+            },
             ..Options::default()
         };
         assert!(!opts.has_work());
@@ -202,6 +211,7 @@ mod tests {
         assert_eq!(opts.watermark.position, Position::Center);
         assert_eq!(opts.watermark.scale_px, 120);
         assert_eq!(opts.compression.max_side_px, 2048);
+        assert!(!opts.filter.filter_favorites_enabled);
     }
 
     #[test]
@@ -210,7 +220,9 @@ mod tests {
         assert_eq!(json["jpeg_quality"], 92);
         assert_eq!(json["subfolder"], "watermarked");
         assert_eq!(json["position"], "bottom_right");
+        assert_eq!(json["filter_favorites_enabled"], false);
         assert!(json.get("compression").is_none());
+        assert!(json.get("filter").is_none());
         assert!(json.get("output").is_none());
     }
 

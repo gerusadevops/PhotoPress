@@ -323,6 +323,7 @@ impl PhotoPressApp {
         let mut favorite_toggled = None;
         let mut visible_items: Vec<(usize, f32)> = Vec::new();
         let generation = self.thumbnails.generation;
+        let filter_favorites = self.options.filter.filter_favorites_enabled;
         let favorite_flags: Vec<bool> = self.preview_list.as_ref().map_or_else(Vec::new, |list| {
             (0..len)
                 .map(|index| {
@@ -374,6 +375,13 @@ impl PhotoPressApp {
                                     egui::pos2(1.0, 1.0),
                                 ),
                                 Color32::WHITE,
+                            );
+                        }
+                        if filter_favorites && !favorite {
+                            painter.rect_filled(
+                                rect,
+                                egui::CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 140),
                             );
                         }
 
@@ -554,8 +562,13 @@ impl PhotoPressApp {
         let Some(path) = list.jobs.get(index).cloned() else {
             return;
         };
-        self.favorites.toggle(&root, &path);
+        let marked = self.favorites.toggle(&root, &path);
         self.favorites.save();
+        if marked {
+            self.set_filter_favorites(true);
+        } else {
+            self.refresh_count();
+        }
     }
 
     pub(crate) fn preview_section(&mut self, ui: &mut egui::Ui) {
@@ -602,6 +615,13 @@ impl PhotoPressApp {
                 let max_width = ui.available_width();
                 let max_height = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(80.0);
                 let mut footer: Option<String> = None;
+                let filter_favorites = self.options.filter.filter_favorites_enabled;
+                let current_is_favorite = self.preview_list.as_ref().is_some_and(|list| {
+                    list.jobs
+                        .get(list.index)
+                        .is_some_and(|path| self.favorites.is_favorite(&list.scan_key.source, path))
+                });
+                let dim_current = filter_favorites && !current_is_favorite;
 
                 if self.current_preview().is_some() {
                     let (viewport_rect, response) = ui.allocate_exact_size(
@@ -667,6 +687,13 @@ impl PhotoPressApp {
                                 ),
                                 Color32::WHITE,
                             );
+                            if dim_current {
+                                ui.painter().with_clip_rect(viewport_rect).rect_filled(
+                                    image_rect,
+                                    egui::CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                                );
+                            }
 
                             if pointer_in_view.is_some() && preview.zoom > PREVIEW_MIN_ZOOM {
                                 ui.ctx().set_cursor_icon(if response.dragged() {
@@ -677,9 +704,14 @@ impl PhotoPressApp {
                             }
 
                             footer = Some(format!(
-                                "{} — preview scaled down — zoom {:.0}%",
+                                "{} — preview scaled down — zoom {:.0}%{}",
                                 preview.path.display(),
-                                preview.zoom * 100.0
+                                preview.zoom * 100.0,
+                                if dim_current {
+                                    " — not a favorite (excluded)"
+                                } else {
+                                    ""
+                                }
                             ));
                         }
                     }
@@ -713,6 +745,13 @@ impl PhotoPressApp {
                                 ),
                                 Color32::WHITE,
                             );
+                            if dim_current {
+                                ui.painter().with_clip_rect(viewport_rect).rect_filled(
+                                    image_rect,
+                                    egui::CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                                );
+                            }
                             shown_thumbnail = true;
                         }
                         if !shown_thumbnail {

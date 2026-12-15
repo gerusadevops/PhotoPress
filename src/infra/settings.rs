@@ -129,6 +129,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.options.watermark.size_mode = SizeMode::Pixels;
         settings.options.watermark.scale_px = 333;
+        settings.options.filter.filter_favorites_enabled = true;
         settings.options.output.subfolder = "exports".to_string();
         settings.last_source_folder = Some(PathBuf::from("/photos"));
         settings.last_watermark = Some("logo.png".to_string());

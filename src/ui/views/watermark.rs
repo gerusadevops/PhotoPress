@@ -7,12 +7,8 @@ use crate::domain::options::{Position, SizeMode};
 use crate::imaging::watermark;
 use crate::ui::app::PhotoPressApp;
 use crate::ui::state::{Notice, WatermarkEntry};
-use crate::ui::theme::{
-    COLOR_ACCENT, COLOR_BORDER, COLOR_LABEL, COLOR_SURFACE_DARK, ICON_WATERMARK,
-};
-use crate::ui::widgets::{
-    muted, option_label, section_icon_cell, section_title, texture_from_dynamic,
-};
+use crate::ui::theme::{COLOR_ACCENT, COLOR_BORDER, COLOR_LABEL, COLOR_SURFACE_DARK};
+use crate::ui::widgets::{muted, option_label, texture_from_dynamic};
 
 impl PhotoPressApp {
     pub(crate) fn sync_watermark(&mut self) {
@@ -150,122 +146,109 @@ impl PhotoPressApp {
         })
     }
 
-    pub(crate) fn watermark_section(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                section_icon_cell(ui, ICON_WATERMARK, self.options.watermark.watermark_enabled);
-                ui.checkbox(
-                    &mut self.options.watermark.watermark_enabled,
-                    section_title("Watermark"),
-                );
-            });
-            if !self.options.watermark.watermark_enabled {
-                return;
+    pub(crate) fn watermark_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let mut remove_selected = false;
+        ui.horizontal(|ui| {
+            if ui.button("Choose image…").clicked() {
+                self.choose_watermark(ui.ctx());
             }
-            ui.add_space(4.0);
-            let mut remove_selected = false;
-            ui.horizontal(|ui| {
-                if ui.button("Choose image…").clicked() {
-                    self.choose_watermark(ui.ctx());
-                }
-                match &self.watermark_path {
-                    Some(path) => {
-                        ui.label(
-                            path.file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string()),
-                        );
-                        if AppController::is_in_library(path)
-                            && ui
-                                .small_button("Remove")
-                                .on_hover_text("Delete this watermark from the library")
-                                .clicked()
-                        {
-                            remove_selected = true;
-                        }
-                    }
-                    None => {
-                        ui.label(muted("No watermark selected"));
+            match &self.watermark_path {
+                Some(path) => {
+                    ui.label(
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                    );
+                    if AppController::is_in_library(path)
+                        && ui
+                            .small_button("Remove")
+                            .on_hover_text("Delete this watermark from the library")
+                            .clicked()
+                    {
+                        remove_selected = true;
                     }
                 }
-            });
-            if remove_selected {
-                self.remove_current_library_watermark(ui.ctx());
+                None => {
+                    ui.label(muted("No watermark selected"));
+                }
             }
-            if let Some(texture) = &self.watermark_texture {
-                ui.add(egui::Image::new(texture).max_height(56.0));
-            }
-            if !self.watermark_library.is_empty() {
-                ui.add_space(2.0);
-                ui.label(option_label("Saved watermarks"));
-                self.watermark_gallery(ui);
-            }
-            ui.add_space(4.0);
-            egui::Grid::new("watermark-grid")
-                .num_columns(2)
-                .spacing([16.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label(option_label("Position"));
-                    egui::ComboBox::from_id_salt("position")
-                        .selected_text(self.options.watermark.position.label())
-                        .show_ui(ui, |ui| {
-                            for position in Position::ALL {
-                                ui.selectable_value(
-                                    &mut self.options.watermark.position,
-                                    position,
-                                    position.label(),
-                                );
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(option_label("Size mode"));
-                    egui::ComboBox::from_id_salt("size-mode")
-                        .selected_text(self.options.watermark.size_mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in SizeMode::ALL {
-                                ui.selectable_value(
-                                    &mut self.options.watermark.size_mode,
-                                    mode,
-                                    mode.label(),
-                                );
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(option_label("Size"));
-                    match self.options.watermark.size_mode {
-                        SizeMode::Percent => {
-                            ui.add(
-                                egui::Slider::new(&mut self.options.watermark.scale_pct, 5..=60)
-                                    .suffix(" % of width"),
-                            );
-                        }
-                        SizeMode::Pixels => {
-                            ui.add(
-                                egui::Slider::new(&mut self.options.watermark.scale_px, 8..=2000)
-                                    .suffix(" px wide"),
-                            );
-                        }
-                    }
-                    ui.end_row();
-
-                    ui.label(option_label("Opacity"));
-                    ui.add(
-                        egui::Slider::new(&mut self.options.watermark.opacity_pct, 0..=100)
-                            .suffix(" %"),
-                    );
-                    ui.end_row();
-
-                    ui.label(option_label("White background"));
-                    ui.checkbox(
-                        &mut self.options.watermark.white_to_transparent,
-                        "Make white transparent",
-                    );
-                    ui.end_row();
-                });
         });
+        if remove_selected {
+            self.remove_current_library_watermark(ui.ctx());
+        }
+        if let Some(texture) = &self.watermark_texture {
+            ui.add(egui::Image::new(texture).max_height(56.0));
+        }
+        if !self.watermark_library.is_empty() {
+            ui.add_space(2.0);
+            ui.label(option_label("Saved watermarks"));
+            self.watermark_gallery(ui);
+        }
+        ui.add_space(4.0);
+        egui::Grid::new("watermark-grid")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(option_label("Position"));
+                egui::ComboBox::from_id_salt("position")
+                    .selected_text(self.options.watermark.position.label())
+                    .show_ui(ui, |ui| {
+                        for position in Position::ALL {
+                            ui.selectable_value(
+                                &mut self.options.watermark.position,
+                                position,
+                                position.label(),
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(option_label("Size mode"));
+                egui::ComboBox::from_id_salt("size-mode")
+                    .selected_text(self.options.watermark.size_mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in SizeMode::ALL {
+                            ui.selectable_value(
+                                &mut self.options.watermark.size_mode,
+                                mode,
+                                mode.label(),
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(option_label("Size"));
+                match self.options.watermark.size_mode {
+                    SizeMode::Percent => {
+                        ui.add(
+                            egui::Slider::new(&mut self.options.watermark.scale_pct, 5..=60)
+                                .suffix(" % of width"),
+                        );
+                    }
+                    SizeMode::Pixels => {
+                        ui.add(
+                            egui::Slider::new(&mut self.options.watermark.scale_px, 8..=2000)
+                                .suffix(" px wide"),
+                        );
+                    }
+                }
+                ui.end_row();
+
+                ui.label(option_label("Opacity"));
+                ui.add(
+                    egui::Slider::new(&mut self.options.watermark.opacity_pct, 0..=100)
+                        .suffix(" %"),
+                );
+                ui.end_row();
+
+                ui.label(option_label("White background"));
+                ui.checkbox(
+                    &mut self.options.watermark.white_to_transparent,
+                    "Make white transparent",
+                );
+                ui.end_row();
+            });
     }
 
     fn watermark_gallery(&mut self, ui: &mut egui::Ui) {

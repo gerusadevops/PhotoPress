@@ -46,6 +46,8 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 - Real-time preview of the result as you change settings.
 - Zoom up to 4× with trackpad pinch or Ctrl/Cmd + scroll, anchored under the pointer; pan by dragging or with two-finger trackpad scrolling, and press Space to reset.
 - Navigate between photos in the folder with a thumbnail strip.
+- **Procedure pipeline**: Compression, Watermark, and Filter favorites live in a single chain of removable, toggleable procedures. Compression and Watermark are present by default, and procedures can be added back from **Add process**.
+- **Favorites**: mark photos with `M` or the thumbnail marker. **Filter favorites** appears automatically in the pipeline when marking a favorite, exports only favorite photos, updates the batch statistics, and dims non-favorite photos in the preview.
 - Estimated final size and total savings before exporting.
 
 ### 📁 Configurable output

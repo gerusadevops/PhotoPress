@@ -25,10 +25,7 @@ pub const ICON_FOLDER: &str = "\u{e0d7}";
 pub const ICON_COMPRESSION: &str = "\u{e220}";
 pub const ICON_WATERMARK: &str = "\u{e3bb}";
 pub const ICON_OUTPUT: &str = "\u{e331}";
-pub const ICON_PROCESS_DEFAULT: &str = "\u{e0ba}";
-pub const ICON_PROCESS_AUTO_ENHANCE: &str = "\u{e220}";
-pub const ICON_PROCESS_SHARPEN: &str = "\u{e3bb}";
-pub const ICON_PROCESS_COLOR_PROFILE: &str = "\u{e331}";
+pub const ICON_FILTER_FAVORITES: &str = "\u{e0ba}";
 
 pub fn configure_appearance(ctx: &egui::Context) {
     configure_fonts(ctx);

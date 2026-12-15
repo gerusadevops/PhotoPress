@@ -29,7 +29,11 @@ impl PhotoPressApp {
     pub(crate) fn refresh_count(&mut self) {
         self.folder_stats = match &self.source_dir {
             None => None,
-            Some(dir) => Some(AppController::folder_stats(dir, &self.options)),
+            Some(dir) => Some(AppController::folder_stats(
+                dir,
+                &self.options,
+                &self.favorites,
+            )),
         };
     }
 
@@ -88,14 +92,28 @@ impl PhotoPressApp {
             });
             match &self.folder_stats {
                 Some(Ok(stats)) if stats.files == 0 => {
-                    ui.colored_label(COLOR_WARNING, "No JPG files found.");
+                    let message = if self.options.filter.filter_favorites_enabled {
+                        "No favorite JPG files found."
+                    } else {
+                        "No JPG files found."
+                    };
+                    ui.colored_label(COLOR_WARNING, message);
                 }
                 Some(Ok(stats)) => {
-                    ui.label(format!(
-                        "{} JPG file(s) found — {}",
-                        stats.files,
-                        format_bytes(stats.total_bytes)
-                    ));
+                    let label = if self.options.filter.filter_favorites_enabled {
+                        format!(
+                            "{} favorite JPG file(s) found — {}",
+                            stats.files,
+                            format_bytes(stats.total_bytes)
+                        )
+                    } else {
+                        format!(
+                            "{} JPG file(s) found — {}",
+                            stats.files,
+                            format_bytes(stats.total_bytes)
+                        )
+                    };
+                    ui.label(label);
                 }
                 Some(Err(error)) => {
                     ui.colored_label(COLOR_ERROR, error);

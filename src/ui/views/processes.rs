@@ -3,8 +3,8 @@ use eframe::egui::{self, RichText};
 use crate::domain::process::ProcessKind;
 use crate::ui::app::PhotoPressApp;
 use crate::ui::theme::{
-    COLOR_ACCENT, COLOR_MUTED, FONT_BODY, FONT_SECTION_ICON, ICON_PROCESS_AUTO_ENHANCE,
-    ICON_PROCESS_COLOR_PROFILE, ICON_PROCESS_DEFAULT, ICON_PROCESS_SHARPEN,
+    COLOR_ACCENT, COLOR_MUTED, FONT_BODY, FONT_SECTION_ICON, ICON_COMPRESSION,
+    ICON_FILTER_FAVORITES, ICON_WATERMARK,
 };
 use crate::ui::widgets::{icon_text, muted, section_icon_cell, section_title};
 
@@ -42,7 +42,7 @@ impl PhotoPressApp {
                     });
                 }
                 if let Some(kind) = selected {
-                    self.process_queue.push(kind);
+                    self.add_procedure(kind);
                     ui.close();
                 }
             });
@@ -72,30 +72,44 @@ impl PhotoPressApp {
                         toggle = Some((index, checked));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Remove").clicked() {
+                        if ui
+                            .small_button("✕")
+                            .on_hover_text("Remove this process")
+                            .clicked()
+                        {
                             remove = Some(index);
                         }
                     });
                 });
                 ui.label(muted(queued.kind.description()));
+                if enabled {
+                    match queued.kind {
+                        ProcessKind::Compression => self.compression_settings(ui),
+                        ProcessKind::Watermark => self.watermark_settings(ui),
+                        ProcessKind::FilterFavorites => {}
+                    }
+                }
             });
             ui.add_space(10.0);
         }
         if let Some((index, enabled)) = toggle {
-            self.process_queue.set_enabled(index, enabled);
+            if let Some(kind) = items.get(index).map(|queued| queued.kind) {
+                self.set_procedure_enabled(kind, enabled);
+            }
         }
         if let Some(index) = remove {
-            self.process_queue.remove(index);
+            if let Some(kind) = items.get(index).map(|queued| queued.kind) {
+                self.process_queue.remove(index);
+                self.set_procedure_enabled(kind, false);
+            }
         }
     }
 }
 
 fn process_icon(kind: ProcessKind) -> &'static str {
-    let icon = match kind {
-        ProcessKind::AutoEnhance => Some(ICON_PROCESS_AUTO_ENHANCE),
-        ProcessKind::Sharpen => Some(ICON_PROCESS_SHARPEN),
-        ProcessKind::Denoise => None,
-        ProcessKind::ColorProfile => Some(ICON_PROCESS_COLOR_PROFILE),
-    };
-    icon.unwrap_or(ICON_PROCESS_DEFAULT)
+    match kind {
+        ProcessKind::Compression => ICON_COMPRESSION,
+        ProcessKind::Watermark => ICON_WATERMARK,
+        ProcessKind::FilterFavorites => ICON_FILTER_FAVORITES,
+    }
 }

@@ -8,7 +8,7 @@ use crate::app::batch::BatchEvent;
 use crate::app::controller::AppController;
 use crate::domain::brand::APP_NAME;
 use crate::domain::options::Options;
-use crate::domain::process::ProcessQueue;
+use crate::domain::process::{ProcessKind, ProcessQueue};
 use crate::infra::favorites::Favorites;
 use crate::infra::settings::{SETTINGS_SCHEMA_VERSION, Settings};
 use crate::ui::icon::load_icon_texture;
@@ -53,6 +53,21 @@ impl PhotoPressApp {
         initial_folder: Option<PathBuf>,
     ) -> Self {
         configure_appearance(&cc.egui_ctx);
+        let mut process_queue = ProcessQueue::default();
+        process_queue.push(ProcessKind::Compression);
+        process_queue.set_kind_enabled(
+            ProcessKind::Compression,
+            settings.options.compression.compression_enabled,
+        );
+        process_queue.push(ProcessKind::Watermark);
+        process_queue.set_kind_enabled(
+            ProcessKind::Watermark,
+            settings.options.watermark.watermark_enabled,
+        );
+        if settings.options.filter.filter_favorites_enabled {
+            process_queue.push(ProcessKind::FilterFavorites);
+            process_queue.set_kind_enabled(ProcessKind::FilterFavorites, true);
+        }
         let mut app = Self {
             source_dir: None,
             thumbnail_worker: spawn_thumbnail_worker(cc.egui_ctx.clone()),
@@ -68,7 +83,7 @@ impl PhotoPressApp {
             watermark_library: Vec::new(),
             icon_texture: load_icon_texture(&cc.egui_ctx),
             options: settings.options.clone(),
-            process_queue: ProcessQueue::default(),
+            process_queue,
             favorites: Favorites::load(),
             last_source_folder: settings.last_source_folder.clone(),
             saved_settings: settings.clone(),
@@ -219,10 +234,6 @@ impl eframe::App for PhotoPressApp {
                         ui.add_space(8.0);
 
                         self.source_section(ui);
-                        ui.add_space(10.0);
-                        self.compression_section(ui);
-                        ui.add_space(10.0);
-                        self.watermark_section(ui);
                         ui.add_space(10.0);
                         self.process_queue_section(ui);
                         ui.add_space(10.0);
