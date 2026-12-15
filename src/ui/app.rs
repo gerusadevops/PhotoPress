@@ -9,6 +9,7 @@ use crate::app::controller::AppController;
 use crate::domain::brand::APP_NAME;
 use crate::domain::options::Options;
 use crate::domain::process::ProcessQueue;
+use crate::infra::favorites::Favorites;
 use crate::infra::settings::{SETTINGS_SCHEMA_VERSION, Settings};
 use crate::ui::icon::load_icon_texture;
 use crate::ui::state::{Notice, Preview, PreviewList, Running, Thumbnails, WatermarkEntry};
@@ -33,6 +34,7 @@ pub struct PhotoPressApp {
     pub(crate) icon_texture: Option<egui::TextureHandle>,
     pub(crate) options: Options,
     pub(crate) process_queue: ProcessQueue,
+    pub(crate) favorites: Favorites,
     pub(crate) last_source_folder: Option<PathBuf>,
     pub(crate) saved_settings: Settings,
     pub(crate) last_window_save: Instant,
@@ -67,6 +69,7 @@ impl PhotoPressApp {
             icon_texture: load_icon_texture(&cc.egui_ctx),
             options: settings.options.clone(),
             process_queue: ProcessQueue::default(),
+            favorites: Favorites::load(),
             last_source_folder: settings.last_source_folder.clone(),
             saved_settings: settings.clone(),
             last_window_save: Instant::now(),

@@ -15,7 +15,8 @@ use crate::ui::workers::{PreviewRequest, ThumbnailRequest};
 
 const THUMB_DISPLAY: f32 = 32.0;
 const THUMB_GAP: f32 = 4.0;
-const THUMB_STRIP_HEIGHT: f32 = 44.0;
+const FAVORITE_MARKER_SIZE: f32 = 9.0;
+const THUMB_STRIP_HEIGHT: f32 = 38.0;
 const THUMB_IDLE_DELAY: Duration = Duration::from_millis(100);
 const PREVIEW_MIN_ZOOM: f32 = 1.0;
 const PREVIEW_MAX_ZOOM: f32 = 4.0;
@@ -25,6 +26,9 @@ impl PhotoPressApp {
         let key_step = arrow_navigation_delta(ctx);
         if key_step != 0 {
             self.step_preview(ctx, key_step);
+        }
+        if favorite_toggle_pressed(ctx) {
+            self.toggle_current_favorite();
         }
         if space_reset_pressed(ctx)
             && let Some(preview) = self.preview.as_mut()
@@ -316,8 +320,18 @@ impl PhotoPressApp {
     fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
         let ctx = ui.ctx().clone();
         let mut clicked = None;
+        let mut favorite_toggled = None;
         let mut visible_items: Vec<(usize, f32)> = Vec::new();
         let generation = self.thumbnails.generation;
+        let favorite_flags: Vec<bool> = self.preview_list.as_ref().map_or_else(Vec::new, |list| {
+            (0..len)
+                .map(|index| {
+                    list.jobs.get(index).is_some_and(|path| {
+                        self.favorites.is_favorite(&list.scan_key.source, path)
+                    })
+                })
+                .collect()
+        });
 
         let output = egui::ScrollArea::horizontal()
             .id_salt(("thumbnail-strip", generation))
@@ -332,11 +346,23 @@ impl PhotoPressApp {
                             egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
                             egui::Sense::click(),
                         );
+                        let marker_hit = egui::Rect::from_min_max(
+                            egui::pos2(
+                                rect.max.x - FAVORITE_MARKER_SIZE,
+                                rect.max.y - FAVORITE_MARKER_SIZE,
+                            ),
+                            rect.max,
+                        );
                         if ui.is_rect_visible(rect) {
                             visible_items.push((index, rect.center().x));
                         }
 
                         let painter = ui.painter();
+                        let favorite = favorite_flags.get(index).copied().unwrap_or(false);
+                        let pointer_pos = response.hover_pos();
+                        let marker_hovered =
+                            pointer_pos.is_some_and(|pos| marker_hit.contains(pos));
+
                         painter.rect_filled(rect, egui::CornerRadius::ZERO, COLOR_SURFACE_DARK);
                         if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
                         {
@@ -352,9 +378,11 @@ impl PhotoPressApp {
                         }
 
                         let is_current = index == current;
+                        let thumb_hovered =
+                            pointer_pos.is_some_and(|pos| rect.contains(pos));
                         let (stroke_color, stroke_width) = if is_current {
                             (COLOR_ACCENT, 2.0)
-                        } else if response.hovered() {
+                        } else if thumb_hovered {
                             (COLOR_LABEL, 1.0)
                         } else {
                             (COLOR_BORDER, 1.0)
@@ -366,8 +394,37 @@ impl PhotoPressApp {
                             egui::StrokeKind::Inside,
                         );
 
+                        let marker_points = vec![
+                            egui::pos2(rect.max.x - FAVORITE_MARKER_SIZE, rect.max.y),
+                            rect.max,
+                            egui::pos2(rect.max.x, rect.max.y - FAVORITE_MARKER_SIZE),
+                        ];
+                        if favorite {
+                            painter.add(egui::Shape::convex_polygon(
+                                marker_points,
+                                COLOR_ACCENT,
+                                egui::Stroke::NONE,
+                            ));
+                        } else if marker_hovered {
+                            painter.add(egui::Shape::convex_polygon(
+                                marker_points,
+                                Color32::TRANSPARENT,
+                                egui::Stroke::new(1.0, COLOR_LABEL),
+                            ));
+                        }
+
+                        if marker_hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         if response.clicked() {
-                            clicked = Some(index);
+                            if response
+                                .interact_pointer_pos()
+                                .is_some_and(|pos| marker_hit.contains(pos))
+                            {
+                                favorite_toggled = Some(index);
+                            } else {
+                                clicked = Some(index);
+                            }
                         }
                         if is_current {
                             current_rect = Some(rect);
@@ -431,6 +488,9 @@ impl PhotoPressApp {
         if let Some(index) = clicked {
             self.select_preview(&ctx, index);
         }
+        if let Some(index) = favorite_toggled {
+            self.toggle_favorite(index);
+        }
     }
 
     fn request_thumbnails(&mut self, ordered: &[usize]) {
@@ -477,6 +537,25 @@ impl PhotoPressApp {
         list.load_failed = false;
         list.error = None;
         ctx.request_repaint();
+    }
+
+    pub(crate) fn toggle_current_favorite(&mut self) {
+        let Some(index) = self.preview_list.as_ref().map(|list| list.index) else {
+            return;
+        };
+        self.toggle_favorite(index);
+    }
+
+    fn toggle_favorite(&mut self, index: usize) {
+        let Some(list) = self.preview_list.as_ref() else {
+            return;
+        };
+        let root = list.scan_key.source.clone();
+        let Some(path) = list.jobs.get(index).cloned() else {
+            return;
+        };
+        self.favorites.toggle(&root, &path);
+        self.favorites.save();
     }
 
     pub(crate) fn preview_section(&mut self, ui: &mut egui::Ui) {
@@ -782,7 +861,8 @@ mod tests {
 
     use super::{
         ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, clamp_preview_pan,
-        order_center_out, scroll_preview_pan, space_reset_pressed, zoom_preview_around,
+        favorite_toggle_pressed, order_center_out, scroll_preview_pan, space_reset_pressed,
+        zoom_preview_around,
     };
 
     fn approx(a: f32, b: f32) -> bool {
@@ -930,6 +1010,24 @@ mod tests {
     }
 
     #[test]
+    fn m_key_requests_favorite_toggle() {
+        let ctx = egui::Context::default();
+        let mut pressed = false;
+        let mut output = ctx.run_pass(arrow_input(egui::Key::M), |ctx| {
+            pressed = favorite_toggle_pressed(ctx);
+        });
+        output.textures_delta.clear();
+        assert!(pressed);
+
+        let mut pressed = true;
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            pressed = favorite_toggle_pressed(ctx);
+        });
+        output.textures_delta.clear();
+        assert!(!pressed);
+    }
+
+    #[test]
     fn auto_prefetch_plan_loads_stride_8_then_4_then_last() {
         let mut states = vec![ThumbProgress::Pending; 20];
         states[..8].fill(ThumbProgress::Done);
@@ -965,6 +1063,14 @@ fn space_reset_pressed(ctx: &egui::Context) -> bool {
         return false;
     }
     ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+}
+
+/// True when `M` is pressed and no text field has focus.
+fn favorite_toggle_pressed(ctx: &egui::Context) -> bool {
+    if ctx.text_edit_focused() {
+        return false;
+    }
+    ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::M))
 }
 
 /// Converts left/right arrow key presses (including key repeat) into a preview

@@ -47,6 +47,10 @@ pub fn watermark_library_dir() -> Option<PathBuf> {
     project_dirs().map(|dirs| dirs.data_dir().join("watermarks"))
 }
 
+pub fn favorites_path() -> Option<PathBuf> {
+    project_dirs().map(|dirs| dirs.data_dir().join("favorites.json"))
+}
+
 impl Settings {
     pub fn load() -> Self {
         settings_path().map_or_else(Self::default, |path| Self::load_from(&path))
