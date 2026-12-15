@@ -70,6 +70,34 @@ pub fn collect_jobs(
     options: &Options,
     favorites: Option<&Favorites>,
 ) -> io::Result<Vec<Job>> {
+    collect_jobs_with_mode(source, options, favorites, false)
+}
+
+/// Same as `collect_jobs`, but keeps the original file name untouched for the
+/// Clone in subdirectory procedure.
+pub fn collect_clone_jobs(
+    source: &Path,
+    options: &Options,
+    favorites: Option<&Favorites>,
+) -> io::Result<Vec<Job>> {
+    collect_jobs_with_mode(source, options, favorites, true)
+}
+
+/// Same as `collect_clone_jobs`, used by Move to subdirectory.
+pub fn collect_move_jobs(
+    source: &Path,
+    options: &Options,
+    favorites: Option<&Favorites>,
+) -> io::Result<Vec<Job>> {
+    collect_jobs_with_mode(source, options, favorites, true)
+}
+
+fn collect_jobs_with_mode(
+    source: &Path,
+    options: &Options,
+    favorites: Option<&Favorites>,
+    clone: bool,
+) -> io::Result<Vec<Job>> {
     let out_root = source.join(options.output.subfolder.trim());
     let favorites = favorites.map(|favorites| favorites.for_folder(source));
     let mut jobs = Vec::new();
@@ -79,6 +107,7 @@ pub fn collect_jobs(
         &out_root,
         options,
         favorites.as_ref(),
+        clone,
         &mut jobs,
     )?;
     jobs.sort_by(|a, b| a.input.cmp(&b.input));
@@ -116,6 +145,7 @@ fn walk(
     out_root: &Path,
     options: &Options,
     favorites: Option<&FolderFavorites<'_>>,
+    clone: bool,
     jobs: &mut Vec<Job>,
 ) -> io::Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
@@ -130,7 +160,7 @@ fn walk(
                 continue;
             }
             if options.output.recursive {
-                walk(root, &path, out_root, options, favorites, jobs)?;
+                walk(root, &path, out_root, options, favorites, clone, jobs)?;
             }
         } else if file_type.is_file() && is_jpeg(&path) {
             if favorites.is_some_and(|favorites| !favorites.contains(&path)) {
@@ -142,11 +172,16 @@ fn walk(
             };
             let file_name = relative.file_name().unwrap_or(OsStr::new(""));
             let relative_dir = relative.parent().unwrap_or(Path::new(""));
-            let output = out_root.join(relative_dir).join(output_file_name(
-                file_name,
-                options.output.naming,
-                options.compression.format,
-            ));
+            let output_name = if clone {
+                file_name.to_os_string()
+            } else {
+                output_file_name(
+                    file_name,
+                    options.output.naming,
+                    options.compression.format,
+                )
+            };
+            let output = out_root.join(relative_dir).join(output_name);
             jobs.push(Job {
                 input: path,
                 output,
@@ -343,5 +378,35 @@ mod tests {
         let options = Options::default();
         let stats = folder_stats(root, &options, &favorites).unwrap();
         assert_eq!(stats.files, 4);
+    }
+
+    #[test]
+    fn clone_jobs_keep_the_original_names_and_format() {
+        let dir = tree();
+        let root = dir.path();
+        let mut options = Options::default();
+        options.output.naming = Naming::Suffix;
+        options.compression.format = OutputFormat::Png;
+
+        let jobs = collect_clone_jobs(root, &options, None).unwrap();
+        let outputs: Vec<String> = jobs
+            .iter()
+            .map(|job| {
+                job.output
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            vec![
+                "watermarked/a.jpg",
+                "watermarked/b.JPEG",
+                "watermarked/nested/d.jpg",
+                "watermarked/nested/deeper/e.Jpg",
+            ]
+        );
     }
 }

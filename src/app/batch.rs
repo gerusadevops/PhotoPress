@@ -25,6 +25,7 @@ pub struct Report {
     pub input_bytes: u64,
     pub output_bytes: u64,
     pub gpu: Option<String>,
+    pub moved_originals: bool,
 }
 
 pub enum BatchEvent {
@@ -59,13 +60,18 @@ pub fn spawn(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            match pipeline::process_job(job, watermark.as_deref(), &options) {
+            let input_size = fs::metadata(&job.input).map(|meta| meta.len()).unwrap_or(0);
+            let result = if options.relocate.move_enabled {
+                pipeline::move_job(job, &options)
+            } else if options.clone.clone_enabled {
+                pipeline::clone_job(job, &options)
+            } else {
+                pipeline::process_job(job, watermark.as_deref(), &options)
+            };
+            match result {
                 Ok(Outcome::Processed) => {
                     processed.fetch_add(1, Ordering::Relaxed);
-                    input_bytes.fetch_add(
-                        fs::metadata(&job.input).map(|meta| meta.len()).unwrap_or(0),
-                        Ordering::Relaxed,
-                    );
+                    input_bytes.fetch_add(input_size, Ordering::Relaxed);
                     output_bytes.fetch_add(
                         fs::metadata(&job.output)
                             .map(|meta| meta.len())
@@ -111,6 +117,7 @@ pub fn spawn(
             gpu: crate::imaging::gpu::was_used()
                 .then(crate::imaging::gpu::active_summary)
                 .flatten(),
+            moved_originals: options.relocate.move_enabled,
         };
         let _ = sender.send(BatchEvent::Finished(report));
     })
@@ -159,5 +166,76 @@ mod tests {
             report.output_bytes,
             fs::metadata(&job.output).unwrap().len()
         );
+    }
+
+    #[test]
+    fn clone_batch_copies_original_bytes_and_reports_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            input: dir.path().join("photo.jpg"),
+            output: dir.path().join("cloned").join("photo.jpg"),
+        };
+        let original = jpeg_bytes();
+        fs::write(&job.input, &original).unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.clone.clone_enabled = true;
+        options.output.subfolder = "cloned".to_string();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        spawn(
+            vec![job.clone()],
+            None,
+            ValidatedOptions::new(options).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            sender,
+        );
+        let report = loop {
+            match receiver.recv().unwrap() {
+                BatchEvent::Progress { .. } => continue,
+                BatchEvent::Finished(report) => break report,
+            }
+        };
+
+        assert_eq!(report.processed, 1);
+        assert_eq!(fs::read(&job.output).unwrap(), original);
+        assert_eq!(report.input_bytes, report.output_bytes);
+    }
+
+    #[test]
+    fn move_batch_moves_original_bytes_and_reports_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            input: dir.path().join("photo.jpg"),
+            output: dir.path().join("moved").join("photo.jpg"),
+        };
+        let original = jpeg_bytes();
+        fs::write(&job.input, &original).unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.relocate.move_enabled = true;
+        options.output.subfolder = "moved".to_string();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        spawn(
+            vec![job.clone()],
+            None,
+            ValidatedOptions::new(options).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            sender,
+        );
+        let report = loop {
+            match receiver.recv().unwrap() {
+                BatchEvent::Progress { .. } => continue,
+                BatchEvent::Finished(report) => break report,
+            }
+        };
+
+        assert_eq!(report.processed, 1);
+        assert!(!job.input.exists());
+        assert_eq!(fs::read(&job.output).unwrap(), original);
+        assert_eq!(report.input_bytes, report.output_bytes);
     }
 }

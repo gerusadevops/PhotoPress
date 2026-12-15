@@ -82,6 +82,59 @@ pub fn process_job(
     Ok(Outcome::Processed)
 }
 
+/// Copies the original file byte for byte into its destination, preserving
+/// metadata and without decoding or re-encoding.
+pub fn clone_job(job: &Job, options: &ValidatedOptions) -> Result<Outcome> {
+    if job.output.exists() && !options.output.overwrite {
+        return Ok(Outcome::Skipped);
+    }
+    if !options.clone.clone_enabled {
+        anyhow::bail!("clone in subdirectory is not enabled");
+    }
+    if let Some(parent) = job.output.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    fs::copy(&job.input, &job.output).with_context(|| {
+        format!(
+            "copying {} to {}",
+            job.input.display(),
+            job.output.display()
+        )
+    })?;
+    Ok(Outcome::Processed)
+}
+
+/// Moves the original file into its destination without re-encoding, removing
+/// it from the source location. Falls back to copy + delete when rename is not
+/// possible (for example across filesystems).
+pub fn move_job(job: &Job, options: &ValidatedOptions) -> Result<Outcome> {
+    if job.output.exists() && !options.output.overwrite {
+        return Ok(Outcome::Skipped);
+    }
+    if !options.relocate.move_enabled {
+        anyhow::bail!("move to subdirectory is not enabled");
+    }
+    if let Some(parent) = job.output.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    if job.output.exists() {
+        fs::remove_file(&job.output)
+            .with_context(|| format!("replacing {}", job.output.display()))?;
+    }
+    if fs::rename(&job.input, &job.output).is_err() {
+        fs::copy(&job.input, &job.output).with_context(|| {
+            format!(
+                "moving {} to {}",
+                job.input.display(),
+                job.output.display()
+            )
+        })?;
+        fs::remove_file(&job.input)
+            .with_context(|| format!("removing {}", job.input.display()))?;
+    }
+    Ok(Outcome::Processed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +389,94 @@ mod tests {
         assert_eq!((ignored.width(), ignored.height()), (40, 20));
         let rotated = decode::decode_upright(&bytes, ExifMode::OrientationOnly).unwrap();
         assert_eq!((rotated.width(), rotated.height()), (20, 40));
+    }
+
+    #[test]
+    fn clone_job_copies_original_bytes_without_reencoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        let original = jpeg_bytes(40, 20, Some(6));
+        fs::write(&job.input, &original).unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.clone.clone_enabled = true;
+        let options = validated(options);
+
+        assert_eq!(clone_job(&job, &options).unwrap(), Outcome::Processed);
+        assert_eq!(fs::read(&job.output).unwrap(), original);
+    }
+
+    #[test]
+    fn clone_job_skips_existing_output_when_overwrite_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        fs::write(&job.input, jpeg_bytes(20, 20, None)).unwrap();
+        fs::create_dir_all(job.output.parent().unwrap()).unwrap();
+        fs::write(&job.output, b"already here").unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.clone.clone_enabled = true;
+        options.output.overwrite = false;
+        let options = validated(options);
+
+        assert_eq!(clone_job(&job, &options).unwrap(), Outcome::Skipped);
+        assert_eq!(fs::read(&job.output).unwrap(), b"already here");
+    }
+
+    #[test]
+    fn move_job_moves_original_bytes_and_removes_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        let original = jpeg_bytes(40, 20, Some(6));
+        fs::write(&job.input, &original).unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.relocate.move_enabled = true;
+        let options = validated(options);
+
+        assert_eq!(move_job(&job, &options).unwrap(), Outcome::Processed);
+        assert!(!job.input.exists());
+        assert_eq!(fs::read(&job.output).unwrap(), original);
+    }
+
+    #[test]
+    fn move_job_replaces_existing_output_when_overwrite_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        let original = jpeg_bytes(20, 20, None);
+        fs::write(&job.input, &original).unwrap();
+        fs::create_dir_all(job.output.parent().unwrap()).unwrap();
+        fs::write(&job.output, b"old file").unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.relocate.move_enabled = true;
+        let options = validated(options);
+
+        assert_eq!(move_job(&job, &options).unwrap(), Outcome::Processed);
+        assert!(!job.input.exists());
+        assert_eq!(fs::read(&job.output).unwrap(), original);
+    }
+
+    #[test]
+    fn move_job_skips_existing_output_when_overwrite_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path(), "photo.jpg");
+        fs::write(&job.input, jpeg_bytes(20, 20, None)).unwrap();
+        fs::create_dir_all(job.output.parent().unwrap()).unwrap();
+        fs::write(&job.output, b"already here").unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.relocate.move_enabled = true;
+        options.output.overwrite = false;
+        let options = validated(options);
+
+        assert_eq!(move_job(&job, &options).unwrap(), Outcome::Skipped);
+        assert!(job.input.exists());
+        assert_eq!(fs::read(&job.output).unwrap(), b"already here");
     }
 }

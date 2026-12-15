@@ -1,14 +1,18 @@
+mod clone;
 mod compression;
 mod filter;
 mod output;
+mod relocate;
 mod watermark;
 
 use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
+pub use clone::CloneOptions;
 pub use compression::{CompressionOptions, OutputFormat};
 pub use filter::FilterOptions;
+pub use relocate::MoveOptions;
 pub use output::{ExifMode, Naming, OutputOptions, validate_subfolder};
 pub use watermark::{Position, SizeMode, WatermarkOptions, WatermarkSize};
 
@@ -26,6 +30,10 @@ pub struct Options {
     #[serde(flatten)]
     pub filter: FilterOptions,
     #[serde(flatten)]
+    pub clone: CloneOptions,
+    #[serde(flatten)]
+    pub relocate: MoveOptions,
+    #[serde(flatten)]
     pub output: OutputOptions,
 }
 
@@ -35,6 +43,8 @@ impl Default for Options {
             compression: CompressionOptions::default(),
             watermark: WatermarkOptions::default(),
             filter: FilterOptions::default(),
+            clone: CloneOptions::default(),
+            relocate: MoveOptions::default(),
             output: OutputOptions::default(),
         }
     }
@@ -47,6 +57,12 @@ impl Options {
 
     pub fn has_work(&self) -> bool {
         self.compression.compression_enabled || self.watermark.watermark_enabled
+    }
+
+    /// Clone/Move in subdirectory are export procedures on their own even
+    /// though they do not render pixels.
+    pub fn has_export_work(&self) -> bool {
+        self.has_work() || self.clone.clone_enabled || self.relocate.move_enabled
     }
 
     /// Compression defines the output quality for lossy formats; watermark-only
@@ -127,6 +143,8 @@ mod tests {
         assert_eq!(opts.compression.max_side_px, 2048);
         assert!(!opts.watermark.watermark_enabled);
         assert!(!opts.filter.filter_favorites_enabled);
+        assert!(!opts.clone.clone_enabled);
+        assert!(!opts.relocate.move_enabled);
         assert_eq!(opts.output.subfolder, "watermarked");
         assert_eq!(opts.output.naming, Naming::Same);
         assert!(opts.output.recursive);
@@ -177,6 +195,15 @@ mod tests {
             ..Options::default()
         };
         assert!(!opts.has_work());
+        assert!(!opts.has_export_work());
+        opts.clone.clone_enabled = true;
+        assert!(!opts.has_work());
+        assert!(opts.has_export_work());
+        opts.clone.clone_enabled = false;
+        opts.relocate.move_enabled = true;
+        assert!(!opts.has_work());
+        assert!(opts.has_export_work());
+        opts.relocate.move_enabled = false;
         opts.watermark.watermark_enabled = true;
         assert!(opts.has_work());
         opts.watermark.watermark_enabled = false;
@@ -214,6 +241,8 @@ mod tests {
         assert_eq!(opts.compression.max_side_px, 2048);
         assert_eq!(opts.compression.format, OutputFormat::Jpeg);
         assert!(!opts.filter.filter_favorites_enabled);
+        assert!(!opts.clone.clone_enabled);
+        assert!(!opts.relocate.move_enabled);
     }
 
     #[test]
@@ -224,8 +253,12 @@ mod tests {
         assert_eq!(json["subfolder"], "watermarked");
         assert_eq!(json["position"], "bottom_right");
         assert_eq!(json["filter_favorites_enabled"], false);
+        assert_eq!(json["clone_enabled"], false);
+        assert_eq!(json["move_enabled"], false);
         assert!(json.get("compression").is_none());
         assert!(json.get("filter").is_none());
+        assert!(json.get("clone").is_none());
+        assert!(json.get("relocate").is_none());
         assert!(json.get("output").is_none());
     }
 

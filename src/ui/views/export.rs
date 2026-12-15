@@ -20,7 +20,7 @@ impl PhotoPressApp {
                 .and_then(|result| result.as_ref().ok())
                 .is_some_and(|stats| stats.files > 0);
         self.source_dir.is_some()
-            && self.options.has_work()
+            && self.options.has_export_work()
             && validate_subfolder(&self.options.output.subfolder).is_ok()
             && (!self.options.watermark.watermark_enabled || self.active_watermark().is_some())
             && has_favorites_to_export
@@ -32,8 +32,11 @@ impl PhotoPressApp {
             .clone()
             .ok_or("Choose a source folder first.")?;
         validate_subfolder(&self.options.output.subfolder)?;
-        if !self.options.has_work() {
-            return Err("Enable at least one stage: Compression or Watermark.".to_string());
+        if !self.options.has_export_work() {
+            return Err(
+                "Enable at least one stage: Compression, Watermark, Clone in subdirectory or Move to subdirectory."
+                    .to_string(),
+            );
         }
         let watermark = if self.options.watermark.watermark_enabled {
             Some(
@@ -121,6 +124,27 @@ impl PhotoPressApp {
             });
 
         let ready = can_process && !running && !starting;
+        let relocation_text = if self.options.clone.clone_enabled || self.options.relocate.move_enabled {
+            let label = if self.options.clone.clone_enabled {
+                "Duplicate"
+            } else {
+                "Move"
+            };
+            self.folder_stats
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .filter(|stats| stats.files > 0 || filter_favorites)
+                .map(|stats| {
+                    let files = if stats.files == 1 {
+                        "1 file".to_string()
+                    } else {
+                        format!("{} files", stats.files)
+                    };
+                    format!("{label}: {files} + {}", format_bytes(stats.total_bytes))
+                })
+        } else {
+            None
+        };
 
         ui.horizontal(|ui| {
             let button = if ready {
@@ -149,6 +173,10 @@ impl PhotoPressApp {
                 ui.label("Scanning folder…");
             }
             if let Some(text) = stats_text {
+                ui.separator();
+                ui.label(text);
+            }
+            if let Some(text) = relocation_text {
                 ui.separator();
                 ui.label(text);
             }

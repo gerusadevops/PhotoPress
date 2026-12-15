@@ -1,23 +1,32 @@
 use serde::{Deserialize, Serialize};
 
-/// Mock process catalog. These entries are placeholders for future pipeline
-/// stages and are only queued in the UI for now.
+/// Catalog of procedures that can be queued in the export pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessKind {
     Compression,
     Watermark,
     FilterFavorites,
+    CloneSubdirectory,
+    MoveToSubdirectory,
 }
 
 impl ProcessKind {
-    pub const ALL: [Self; 3] = [Self::Compression, Self::Watermark, Self::FilterFavorites];
+    pub const ALL: [Self; 5] = [
+        Self::Compression,
+        Self::Watermark,
+        Self::FilterFavorites,
+        Self::CloneSubdirectory,
+        Self::MoveToSubdirectory,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Compression => "Compression",
             Self::Watermark => "Watermark",
             Self::FilterFavorites => "Filter favorites",
+            Self::CloneSubdirectory => "Clone in subdirectory",
+            Self::MoveToSubdirectory => "Move to subdirectory",
         }
     }
 
@@ -29,6 +38,12 @@ impl ProcessKind {
             Self::Watermark => "Draw a watermark on the exported photos.",
             Self::FilterFavorites => {
                 "Export only the photos marked as favorites (press M or click the thumbnail marker)."
+            }
+            Self::CloneSubdirectory => {
+                "Copy the original files byte for byte into the Output subfolder with their original names. Disables Compression and Watermark."
+            }
+            Self::MoveToSubdirectory => {
+                "Move the original files byte for byte into the Output subfolder with their original names, removing them from the source folder. Disables Compression, Watermark and Clone in subdirectory."
             }
         }
     }
@@ -155,6 +170,8 @@ mod tests {
         assert!(ProcessKind::Compression.has_settings());
         assert!(ProcessKind::Watermark.has_settings());
         assert!(!ProcessKind::FilterFavorites.has_settings());
+        assert!(!ProcessKind::CloneSubdirectory.has_settings());
+        assert!(!ProcessKind::MoveToSubdirectory.has_settings());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::domain::process::{ProcessKind, QueuedProcess};
 use crate::ui::app::PhotoPressApp;
 use crate::ui::theme::{
     COLOR_ACCENT, COLOR_MUTED, FONT_BODY, FONT_SECTION_ICON, ICON_COMPRESSION,
-    ICON_FILTER_FAVORITES, ICON_WATERMARK,
+    ICON_FILTER_FAVORITES, ICON_OUTPUT, ICON_WATERMARK,
 };
 use crate::ui::widgets::{icon_text, muted, section_icon_cell, section_title};
 
@@ -183,7 +183,9 @@ impl PhotoPressApp {
             match queued.kind {
                 ProcessKind::Compression => self.compression_settings(ui),
                 ProcessKind::Watermark => self.watermark_settings(ui),
-                ProcessKind::FilterFavorites => {}
+                ProcessKind::FilterFavorites
+                | ProcessKind::CloneSubdirectory
+                | ProcessKind::MoveToSubdirectory => {}
             }
         });
     }
@@ -207,7 +209,9 @@ impl PhotoPressApp {
         match kind {
             ProcessKind::Compression => self.compression_summary(),
             ProcessKind::Watermark => self.watermark_summary(),
-            ProcessKind::FilterFavorites => String::new(),
+            ProcessKind::FilterFavorites
+            | ProcessKind::CloneSubdirectory
+            | ProcessKind::MoveToSubdirectory => String::new(),
         }
     }
 }
@@ -217,5 +221,6 @@ fn process_icon(kind: ProcessKind) -> &'static str {
         ProcessKind::Compression => ICON_COMPRESSION,
         ProcessKind::Watermark => ICON_WATERMARK,
         ProcessKind::FilterFavorites => ICON_FILTER_FAVORITES,
+        ProcessKind::CloneSubdirectory | ProcessKind::MoveToSubdirectory => ICON_OUTPUT,
     }
 }

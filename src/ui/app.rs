@@ -7,7 +7,7 @@ use image::DynamicImage;
 use crate::app::batch::BatchEvent;
 use crate::app::controller::AppController;
 use crate::domain::brand::APP_NAME;
-use crate::domain::options::Options;
+use crate::domain::options::{ExifMode, Options};
 use crate::domain::process::{ProcessKind, ProcessQueue};
 use crate::infra::favorites::Favorites;
 use crate::infra::settings::{SETTINGS_SCHEMA_VERSION, Settings};
@@ -36,6 +36,9 @@ pub struct PhotoPressApp {
     pub(crate) preview_worker: PreviewWorker,
     pub(crate) preview_generation: u64,
     pub(crate) pending_preview: Option<PreviewRequestKey>,
+    pub(crate) preview_prefetch_target: Option<(PathBuf, ExifMode)>,
+    pub(crate) preview_prefetch_key: Option<(PathBuf, ExifMode)>,
+    pub(crate) preview_motion_at: Option<Instant>,
     pub(crate) preview_scan_worker: FolderScanWorker,
     pub(crate) preview_scan_generation: u64,
     pub(crate) pending_preview_scan: Option<PreviewScanKey>,
@@ -92,6 +95,14 @@ impl PhotoPressApp {
             process_queue.push(ProcessKind::FilterFavorites);
             process_queue.set_kind_enabled(ProcessKind::FilterFavorites, true);
         }
+        if settings.options.clone.clone_enabled {
+            process_queue.push(ProcessKind::CloneSubdirectory);
+            process_queue.set_kind_enabled(ProcessKind::CloneSubdirectory, true);
+        }
+        if settings.options.relocate.move_enabled {
+            process_queue.push(ProcessKind::MoveToSubdirectory);
+            process_queue.set_kind_enabled(ProcessKind::MoveToSubdirectory, true);
+        }
         let mut app = Self {
             source_dir: None,
             thumbnail_worker: spawn_thumbnail_worker(cc.egui_ctx.clone()),
@@ -99,6 +110,9 @@ impl PhotoPressApp {
             preview_worker: spawn_preview_worker(cc.egui_ctx.clone()),
             preview_generation: 0,
             pending_preview: None,
+            preview_prefetch_target: None,
+            preview_prefetch_key: None,
+            preview_motion_at: None,
             preview_scan_worker: spawn_folder_scan_worker(cc.egui_ctx.clone()),
             preview_scan_generation: 0,
             pending_preview_scan: None,
@@ -180,8 +194,17 @@ impl PhotoPressApp {
         };
         if let Some(report) = finished {
             let should_open = !report.cancelled && report.processed > 0;
+            let moved_originals = report.moved_originals;
             self.report = Some(report);
             self.running = None;
+            if moved_originals {
+                self.refresh_count();
+                self.preview = None;
+                self.preview_list = None;
+                self.pending_preview_scan = None;
+                self.pending_preview = None;
+                self.preview_error = None;
+            }
             if should_open
                 && let Some(dir) = output_dir
                 && dir.is_dir()

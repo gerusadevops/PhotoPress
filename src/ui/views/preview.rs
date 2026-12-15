@@ -1,11 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
 use super::timeline_ruler::{RULER_GAP, RULER_HEIGHT, paint_timeline_ruler};
-use crate::domain::options::validate_subfolder;
+use crate::domain::options::{ExifMode, validate_subfolder};
 use crate::domain::timeline::{BURST_GAP_SECONDS, PhotoTime, TimelineEntry, detect_bursts};
 use crate::ui::app::PhotoPressApp;
 use crate::ui::format::format_bytes;
@@ -24,6 +24,7 @@ const FAVORITE_MARKER_SIZE: f32 = 9.0;
 const THUMB_STRIP_HEIGHT: f32 = THUMB_DISPLAY + 6.0;
 const TIMELINE_SECTION_HEIGHT: f32 = RULER_HEIGHT + RULER_GAP + THUMB_STRIP_HEIGHT;
 const THUMB_IDLE_DELAY: Duration = Duration::from_millis(100);
+const PREVIEW_PREFETCH_IDLE: Duration = Duration::from_millis(250);
 const PREVIEW_MIN_ZOOM: f32 = 1.0;
 const PREVIEW_MAX_ZOOM: f32 = 4.0;
 
@@ -72,6 +73,11 @@ impl PhotoPressApp {
                 self.timeline_generation = self.timeline_generation.wrapping_add(1);
                 self.preview_generation = self.preview_generation.wrapping_add(1);
                 self.preview_scan_generation = self.preview_scan_generation.wrapping_add(1);
+                self.preview_prefetch_target = None;
+                self.preview_prefetch_key = None;
+                self.preview_motion_at = None;
+                self.preview_worker.cancel_prefetch();
+                self.preview_worker.clear_cache();
                 self.pending_preview_scan = Some(scan_key.clone());
                 self.preview_scan_worker.send(FolderScanRequest {
                     generation: self.preview_scan_generation,
@@ -150,6 +156,73 @@ impl PhotoPressApp {
             watermark_image,
             watermark_path,
         });
+    }
+
+    fn note_preview_motion(&mut self) {
+        self.preview_motion_at = Some(Instant::now());
+        if self.preview_prefetch_key.take().is_some() {
+            self.preview_worker.cancel_prefetch();
+        }
+    }
+
+    fn update_preview_prefetch(&mut self, ctx: &egui::Context) {
+        let target = self.preview_list.as_ref().and_then(|list| {
+            list.jobs
+                .get(list.index)
+                .map(|path| (path.clone(), self.options.output.exif_mode))
+        });
+        if self.preview_prefetch_target != target {
+            self.preview_prefetch_target = target.clone();
+            self.note_preview_motion();
+        }
+        let Some(target) = target else {
+            return;
+        };
+        if self.pending_preview.is_some()
+            || self.pending_preview_scan.is_some()
+            || self
+                .preview_list
+                .as_ref()
+                .is_some_and(|list| list.load_failed)
+        {
+            return;
+        }
+        if let Some(last) = self.preview_motion_at {
+            let elapsed = last.elapsed();
+            if elapsed < PREVIEW_PREFETCH_IDLE {
+                ctx.request_repaint_after(PREVIEW_PREFETCH_IDLE - elapsed);
+                return;
+            }
+        }
+        if self.preview_prefetch_key.as_ref() == Some(&target) {
+            return;
+        }
+        let Some(list) = self.preview_list.as_ref() else {
+            return;
+        };
+        let len = list.jobs.len();
+        if len <= 1 {
+            return;
+        }
+        let mut paths: Vec<(PathBuf, ExifMode)> = Vec::new();
+        for delta in [-1isize, 1] {
+            let neighbor = step_index(list.index, len, delta);
+            if neighbor == list.index {
+                continue;
+            }
+            let Some(path) = list.jobs.get(neighbor) else {
+                continue;
+            };
+            let entry = (path.clone(), target.1);
+            if !paths.contains(&entry) {
+                paths.push(entry);
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        self.preview_worker.prefetch(paths);
+        self.preview_prefetch_key = Some(target);
     }
 
     pub(crate) fn drain_preview_scan_results(&mut self) {
@@ -587,6 +660,7 @@ impl PhotoPressApp {
             self.thumbnails.last_scroll_at = Some(Instant::now());
             self.thumbnails.immediate_load = false;
             self.cancel_thumbnail_loads();
+            self.note_preview_motion();
         }
 
         let idle = self
@@ -1004,6 +1078,7 @@ impl PhotoPressApp {
                     ui.label(RichText::new(text).weak().small());
                 }
             });
+        self.update_preview_prefetch(ui.ctx());
     }
 }
 

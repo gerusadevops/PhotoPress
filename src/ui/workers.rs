@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -193,13 +193,99 @@ pub struct PreviewResult {
     pub result: Result<RenderedPreview, String>,
 }
 
-pub type PreviewWorker = Worker<PreviewRequest, PreviewResult>;
+type PreviewCacheKey = (PathBuf, ExifMode);
+
+const PREVIEW_CACHE_CAPACITY: usize = 4;
+
+struct PreviewCache {
+    entries: Mutex<Vec<(PreviewCacheKey, Arc<PreviewSource>)>>,
+}
+
+impl PreviewCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn get(&self, path: &Path, mode: ExifMode) -> Option<Arc<PreviewSource>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let position = entries
+            .iter()
+            .position(|((entry_path, entry_mode), _)| *entry_mode == mode && entry_path == path)?;
+        let entry = entries.remove(position);
+        let source = Arc::clone(&entry.1);
+        entries.push(entry);
+        Some(source)
+    }
+
+    fn contains(&self, path: &Path, mode: ExifMode) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries
+            .iter()
+            .any(|((entry_path, entry_mode), _)| *entry_mode == mode && entry_path == path)
+    }
+
+    fn insert(&self, key: PreviewCacheKey, source: Arc<PreviewSource>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries.retain(|(existing, _)| *existing != key);
+        entries.push((key, source));
+        if entries.len() > PREVIEW_CACHE_CAPACITY {
+            let excess = entries.len() - PREVIEW_CACHE_CAPACITY;
+            entries.drain(..excess);
+        }
+    }
+
+    fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+}
+
+struct PrefetchJob {
+    epoch: u64,
+    paths: Vec<(PathBuf, ExifMode)>,
+}
+
+pub struct PreviewWorker {
+    worker: Worker<PreviewRequest, PreviewResult>,
+    prefetch_tx: Sender<PrefetchJob>,
+    prefetch_epoch: Arc<AtomicU64>,
+    cache: Arc<PreviewCache>,
+}
+
+impl PreviewWorker {
+    pub fn send(&self, request: PreviewRequest) {
+        self.worker.send(request);
+    }
+
+    pub fn try_recv(&self) -> Result<PreviewResult, TryRecvError> {
+        self.worker.try_recv()
+    }
+
+    /// Decodes the given photos into the shared cache so switching to them
+    /// only has to compose the final preview.
+    pub fn prefetch(&self, paths: Vec<(PathBuf, ExifMode)>) {
+        let epoch = self.prefetch_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.prefetch_tx.send(PrefetchJob { epoch, paths });
+    }
+
+    pub fn cancel_prefetch(&self) {
+        self.prefetch_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.clear();
+    }
+}
 
 pub fn spawn_preview_worker(ctx: egui::Context) -> PreviewWorker {
-    let cache: Arc<Mutex<Option<((PathBuf, ExifMode), Arc<PreviewSource>)>>> =
-        Arc::new(Mutex::new(None));
-    Worker::spawn(ctx, 1, true, move |request: PreviewRequest| {
-        let result = render_preview(&request, &cache);
+    let cache = Arc::new(PreviewCache::new());
+    let render_cache = Arc::clone(&cache);
+    let worker = Worker::spawn(ctx, 1, true, move |request: PreviewRequest| {
+        let result = render_preview(&request, &render_cache);
         PreviewResult {
             generation: request.generation,
             path: request.path,
@@ -208,32 +294,57 @@ pub fn spawn_preview_worker(ctx: egui::Context) -> PreviewWorker {
             watermark_path: request.watermark_path,
             result,
         }
-    })
+    });
+
+    let prefetch_cache = Arc::clone(&cache);
+    let prefetch_epoch = Arc::new(AtomicU64::new(0));
+    let job_epoch = Arc::clone(&prefetch_epoch);
+    let (prefetch_tx, prefetch_rx) = channel::<PrefetchJob>();
+    std::thread::spawn(move || {
+        while let Ok(mut job) = prefetch_rx.recv() {
+            while let Ok(newer) = prefetch_rx.try_recv() {
+                job = newer;
+            }
+            for (path, exif_mode) in job.paths {
+                if job.epoch != job_epoch.load(Ordering::SeqCst) {
+                    break;
+                }
+                if prefetch_cache.contains(&path, exif_mode) {
+                    continue;
+                }
+                if let Ok(source) = preview::load_preview_base(&path, exif_mode)
+                    && job.epoch == job_epoch.load(Ordering::SeqCst)
+                {
+                    prefetch_cache.insert((path, exif_mode), Arc::new(source));
+                }
+            }
+        }
+    });
+
+    PreviewWorker {
+        worker,
+        prefetch_tx,
+        prefetch_epoch,
+        cache,
+    }
 }
 
 fn render_preview(
     request: &PreviewRequest,
-    cache: &Mutex<Option<((PathBuf, ExifMode), Arc<PreviewSource>)>>,
+    cache: &PreviewCache,
 ) -> Result<RenderedPreview, String> {
-    let source = {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let needs_reload = guard.as_ref().is_none_or(|((path, exif_mode), _)| {
-            *path != request.path || *exif_mode != request.exif_mode
-        });
-        if needs_reload {
+    let source = match cache.get(&request.path, request.exif_mode) {
+        Some(source) => source,
+        None => {
             let loaded = Arc::new(preview::load_preview_base(
                 &request.path,
                 request.exif_mode,
             )?);
-            *guard = Some((
+            cache.insert(
                 (request.path.clone(), request.exif_mode),
                 Arc::clone(&loaded),
-            ));
+            );
             loaded
-        } else {
-            Arc::clone(&guard.as_ref().expect("checked above").1)
         }
     };
     let rendered = preview::compose_preview(
@@ -400,6 +511,21 @@ mod tests {
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 90);
         encoder.encode_image(&image).unwrap();
         buffer
+    }
+
+    #[test]
+    fn preview_prefetch_caches_decoded_base_images() {
+        let worker = spawn_preview_worker(egui::Context::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        std::fs::write(&path, tiny_jpeg()).unwrap();
+
+        worker.prefetch(vec![(path.clone(), ExifMode::Ignore)]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.cache.contains(&path, ExifMode::Ignore) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.cache.contains(&path, ExifMode::Ignore));
     }
 
     #[test]

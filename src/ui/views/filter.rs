@@ -23,24 +23,72 @@ impl PhotoPressApp {
             return;
         }
         self.process_queue.push(kind);
-        self.process_queue.set_kind_enabled(kind, true);
-        match kind {
-            ProcessKind::Compression => self.options.compression.compression_enabled = true,
-            ProcessKind::Watermark => self.options.watermark.watermark_enabled = true,
-            ProcessKind::FilterFavorites => {}
-        }
+        self.set_procedure_enabled(kind, true);
     }
 
     pub(crate) fn set_procedure_enabled(&mut self, kind: ProcessKind, enabled: bool) {
-        if kind == ProcessKind::FilterFavorites {
-            self.set_filter_favorites(enabled);
-            return;
-        }
-        self.process_queue.set_kind_enabled(kind, enabled);
         match kind {
-            ProcessKind::Compression => self.options.compression.compression_enabled = enabled,
-            ProcessKind::Watermark => self.options.watermark.watermark_enabled = enabled,
-            ProcessKind::FilterFavorites => {}
+            ProcessKind::FilterFavorites => self.set_filter_favorites(enabled),
+            ProcessKind::Compression => {
+                if enabled {
+                    self.disable_relocation_procedures();
+                }
+                self.process_queue
+                    .set_kind_enabled(ProcessKind::Compression, enabled);
+                self.options.compression.compression_enabled = enabled;
+            }
+            ProcessKind::Watermark => {
+                if enabled {
+                    self.disable_relocation_procedures();
+                }
+                self.process_queue
+                    .set_kind_enabled(ProcessKind::Watermark, enabled);
+                self.options.watermark.watermark_enabled = enabled;
+            }
+            ProcessKind::CloneSubdirectory => {
+                if enabled {
+                    self.disable_render_stages();
+                    self.disable_move();
+                }
+                self.process_queue
+                    .set_kind_enabled(ProcessKind::CloneSubdirectory, enabled);
+                self.options.clone.clone_enabled = enabled;
+            }
+            ProcessKind::MoveToSubdirectory => {
+                if enabled {
+                    self.disable_render_stages();
+                    self.disable_clone();
+                }
+                self.process_queue
+                    .set_kind_enabled(ProcessKind::MoveToSubdirectory, enabled);
+                self.options.relocate.move_enabled = enabled;
+            }
         }
+    }
+
+    fn disable_relocation_procedures(&mut self) {
+        self.disable_clone();
+        self.disable_move();
+    }
+
+    fn disable_render_stages(&mut self) {
+        self.options.compression.compression_enabled = false;
+        self.options.watermark.watermark_enabled = false;
+        self.process_queue
+            .set_kind_enabled(ProcessKind::Compression, false);
+        self.process_queue
+            .set_kind_enabled(ProcessKind::Watermark, false);
+    }
+
+    fn disable_clone(&mut self) {
+        self.options.clone.clone_enabled = false;
+        self.process_queue
+            .set_kind_enabled(ProcessKind::CloneSubdirectory, false);
+    }
+
+    fn disable_move(&mut self) {
+        self.options.relocate.move_enabled = false;
+        self.process_queue
+            .set_kind_enabled(ProcessKind::MoveToSubdirectory, false);
     }
 }

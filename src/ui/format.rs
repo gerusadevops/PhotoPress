@@ -16,7 +16,9 @@ pub fn percent_change(new_bytes: u64, old_bytes: u64) -> String {
         return String::new();
     }
     let pct = (new_bytes as f64 / old_bytes as f64 - 1.0) * 100.0;
-    if pct <= 0.0 {
+    if pct.abs() < 0.5 {
+        " (0%)".to_string()
+    } else if pct < 0.0 {
         format!(" (-{:.0}%)", -pct)
     } else {
         format!(" (+{:.0}%)", pct)
@@ -62,6 +64,7 @@ mod tests {
     fn percent_change_formats_savings_and_growth() {
         assert_eq!(percent_change(75, 100), " (-25%)");
         assert_eq!(percent_change(125, 100), " (+25%)");
+        assert_eq!(percent_change(100, 100), " (0%)");
         assert_eq!(percent_change(100, 0), "");
     }
 }
