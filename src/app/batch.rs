@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use rayon::prelude::*;
 
-use crate::domain::options::ValidatedOptions;
+use crate::domain::options::{ExportType, ValidatedOptions};
 use crate::domain::plan::Job;
 use crate::imaging::pipeline::{self, Outcome};
 
@@ -61,12 +61,12 @@ pub fn spawn(
                 return;
             }
             let input_size = fs::metadata(&job.input).map(|meta| meta.len()).unwrap_or(0);
-            let result = if options.relocate.move_enabled {
-                pipeline::move_job(job, &options)
-            } else if options.clone.clone_enabled {
-                pipeline::clone_job(job, &options)
-            } else {
-                pipeline::process_job(job, watermark.as_deref(), &options)
+            let result = match options.export_type {
+                ExportType::ProcessedImages => {
+                    pipeline::process_job(job, watermark.as_deref(), &options)
+                }
+                ExportType::CloneSubdirectory => pipeline::clone_job(job, &options),
+                ExportType::MoveSubdirectory => pipeline::move_job(job, &options),
             };
             match result {
                 Ok(Outcome::Processed) => {
@@ -117,7 +117,7 @@ pub fn spawn(
             gpu: crate::imaging::gpu::was_used()
                 .then(crate::imaging::gpu::active_summary)
                 .flatten(),
-            moved_originals: options.relocate.move_enabled,
+            moved_originals: options.export_type == ExportType::MoveSubdirectory,
         };
         let _ = sender.send(BatchEvent::Finished(report));
     })
@@ -126,7 +126,7 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::options::Options;
+    use crate::domain::options::{ExportType, Options};
 
     fn jpeg_bytes() -> Vec<u8> {
         let image = image::RgbImage::new(40, 30);
@@ -180,8 +180,8 @@ mod tests {
 
         let mut options = Options::default();
         options.compression.compression_enabled = false;
-        options.clone.clone_enabled = true;
-        options.output.subfolder = "cloned".to_string();
+        options.export_type = ExportType::CloneSubdirectory;
+        options.clone_output.subfolder = "cloned".to_string();
 
         let (sender, receiver) = std::sync::mpsc::channel();
         spawn(
@@ -215,8 +215,8 @@ mod tests {
 
         let mut options = Options::default();
         options.compression.compression_enabled = false;
-        options.relocate.move_enabled = true;
-        options.output.subfolder = "moved".to_string();
+        options.export_type = ExportType::MoveSubdirectory;
+        options.move_output.subfolder = "moved".to_string();
 
         let (sender, receiver) = std::sync::mpsc::channel();
         spawn(

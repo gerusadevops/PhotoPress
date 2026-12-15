@@ -1,12 +1,12 @@
 use eframe::egui::{self, RichText};
 
-use crate::domain::process::{ProcessKind, QueuedProcess};
+use crate::domain::process::{ProcessCategory, ProcessKind, QueuedProcess};
 use crate::ui::app::PhotoPressApp;
 use crate::ui::theme::{
     COLOR_ACCENT, COLOR_MUTED, FONT_BODY, FONT_SECTION_ICON, ICON_COMPRESSION,
     ICON_FILTER_FAVORITES, ICON_OUTPUT, ICON_WATERMARK,
 };
-use crate::ui::widgets::{icon_text, muted, section_icon_cell, section_title};
+use crate::ui::widgets::{icon_text, muted, option_label, section_icon_cell, section_title};
 
 impl PhotoPressApp {
     pub(crate) fn process_queue_section(&mut self, ui: &mut egui::Ui) {
@@ -16,33 +16,79 @@ impl PhotoPressApp {
             let button =
                 ui.add(egui::Button::new(RichText::new("Add process").size(FONT_BODY)).small());
             egui::Popup::menu(&button).show(|ui| {
-                ui.set_min_width(280.0);
+                ui.set_min_width(320.0);
                 ui.label(section_title("Queue a process"));
                 ui.add_space(4.0);
                 let mut selected = None;
-                for kind in ProcessKind::ALL {
-                    let queued = self.process_queue.is_queued(kind);
-                    ui.horizontal(|ui| {
-                        ui.label(icon_text(
-                            process_icon(kind),
-                            FONT_SECTION_ICON,
-                            if queued { COLOR_MUTED } else { COLOR_ACCENT },
-                        ));
-                        let response = ui
-                            .add_enabled(!queued, egui::Button::new(kind.name()).small())
-                            .on_hover_text(kind.description());
-                        if response.clicked() {
-                            selected = Some(kind);
+                let current_export_kind =
+                    ProcessKind::from_export_type(self.options.export_type);
+                for category in ProcessCategory::ALL {
+                    if category == ProcessCategory::ExportType {
+                        ui.separator();
+                    }
+                    ui.label(section_title(category.label()));
+                    ui.add_space(2.0);
+                    for kind in ProcessKind::ALL {
+                        if kind.category() != category {
+                            continue;
                         }
-                        ui.label(muted(if queued {
-                            "Already queued"
-                        } else {
-                            kind.description()
-                        }));
-                    });
+                        ui.horizontal(|ui| {
+                            if category == ProcessCategory::ExportType {
+                                let current = kind == current_export_kind;
+                                ui.label(icon_text(
+                                    process_icon(kind),
+                                    FONT_SECTION_ICON,
+                                    if current { COLOR_MUTED } else { COLOR_ACCENT },
+                                ));
+                                let response = ui
+                                    .add_enabled(
+                                        !current,
+                                        egui::Button::new(kind.name()).small(),
+                                    )
+                                    .on_hover_text(kind.description());
+                                if response.clicked() {
+                                    selected = Some(kind);
+                                }
+                                ui.label(muted(if current {
+                                    "Current export type"
+                                } else {
+                                    kind.description()
+                                }));
+                            } else {
+                                let queued = self.process_queue.is_queued(kind);
+                                let block_reason = self.procedure_block_reason(kind);
+                                ui.label(icon_text(
+                                    process_icon(kind),
+                                    FONT_SECTION_ICON,
+                                    if queued { COLOR_MUTED } else { COLOR_ACCENT },
+                                ));
+                                let response = ui
+                                    .add_enabled(
+                                        !queued,
+                                        egui::Button::new(kind.name()).small(),
+                                    )
+                                    .on_hover_text(kind.description());
+                                if response.clicked() {
+                                    selected = Some(kind);
+                                }
+                                ui.label(muted(if queued {
+                                    "Already queued"
+                                } else if let Some(reason) = block_reason {
+                                    reason
+                                } else {
+                                    kind.description()
+                                }));
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
                 }
                 if let Some(kind) = selected {
-                    self.add_procedure(kind);
+                    if let Some(export_type) = kind.export_type() {
+                        self.set_export_type(export_type);
+                    } else {
+                        self.add_procedure(kind);
+                    }
                     ui.close();
                 }
             });
@@ -57,48 +103,78 @@ impl PhotoPressApp {
         let items = self.process_queue.items().to_vec();
         let mut remove = None;
         let mut toggle = None;
-        for (index, queued) in items.iter().enumerate() {
-            let enabled = queued.enabled;
-            let collapsible = queued.kind.has_settings();
-            let expanded = !self.process_collapsed(queued.kind);
-            ui.group(|ui| {
-                ui.set_min_width(ui.available_width());
-                if collapsible {
-                    self.collapsible_process_card(
-                        ui,
-                        index,
-                        *queued,
-                        expanded,
-                        &mut toggle,
-                        &mut remove,
-                    );
-                } else {
-                    ui.horizontal(|ui| {
-                        // Reserve the disclosure gutter so every process icon aligns.
-                        ui.allocate_space(egui::vec2(ui.spacing().indent, ui.spacing().icon_width));
-                        section_icon_cell(ui, process_icon(queued.kind), enabled);
-                        let mut checked = enabled;
-                        if ui
-                            .checkbox(&mut checked, section_title(queued.kind.name()))
-                            .on_hover_text("Enable or disable this process")
-                            .changed()
-                        {
-                            toggle = Some((index, checked));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("✕")
-                                .on_hover_text("Remove this process")
-                                .clicked()
-                            {
-                                remove = Some(index);
+        for category in ProcessCategory::ALL {
+            let entries: Vec<(usize, QueuedProcess)> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, queued)| queued.kind.category() == category)
+                .map(|(index, queued)| (index, *queued))
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            ui.label(option_label(category.label()));
+            ui.add_space(2.0);
+            for (index, queued) in entries {
+                let enabled = queued.enabled;
+                let collapsible = queued.kind.has_settings();
+                let expanded = !self.process_collapsed(queued.kind);
+                ui.group(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    if collapsible {
+                        self.collapsible_process_card(
+                            ui,
+                            index,
+                            queued,
+                            expanded,
+                            &mut toggle,
+                            &mut remove,
+                        );
+                    } else {
+                        let block_reason = if enabled {
+                            None
+                        } else {
+                            self.procedure_block_reason(queued.kind)
+                        };
+                        ui.horizontal(|ui| {
+                            // Reserve the disclosure gutter so every process icon aligns.
+                            ui.allocate_space(egui::vec2(
+                                ui.spacing().indent,
+                                ui.spacing().icon_width,
+                            ));
+                            section_icon_cell(ui, process_icon(queued.kind), enabled);
+                            let mut checked = enabled;
+                            let checkbox = ui
+                                .add_enabled_ui(block_reason.is_none(), |ui| {
+                                    ui.checkbox(&mut checked, section_title(queued.kind.name()))
+                                })
+                                .inner;
+                            let checkbox = if let Some(reason) = block_reason {
+                                checkbox.on_disabled_hover_text(reason)
+                            } else {
+                                checkbox.on_hover_text("Enable or disable this process")
+                            };
+                            if checkbox.changed() {
+                                toggle = Some((index, checked));
                             }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("✕")
+                                        .on_hover_text("Remove this process")
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                },
+                            );
                         });
-                    });
-                    ui.label(muted(queued.kind.description()));
-                }
-            });
-            ui.add_space(10.0);
+                        ui.label(muted(queued.kind.description()));
+                    }
+                });
+                ui.add_space(10.0);
+            }
         }
         if let Some((index, enabled)) = toggle {
             if let Some(kind) = items.get(index).map(|queued| queued.kind) {
@@ -129,33 +205,52 @@ impl PhotoPressApp {
             expanded,
         );
         state.set_open(expanded);
+        let is_export_type = queued.kind.category() == ProcessCategory::ExportType;
         let mut checked = queued.enabled;
+        let block_reason = if queued.enabled || is_export_type {
+            None
+        } else {
+            self.procedure_block_reason(queued.kind)
+        };
         let mut checkbox_rect = egui::Rect::NOTHING;
         let mut remove_rect = egui::Rect::NOTHING;
         let mut arrow_rect = egui::Rect::NOTHING;
         let header = ui.horizontal(|ui| {
             let arrow = state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
             arrow_rect = arrow.rect;
-            section_icon_cell(ui, process_icon(queued.kind), queued.enabled);
-            let checkbox = ui
-                .checkbox(&mut checked, "")
-                .on_hover_text("Enable or disable this process");
-            checkbox_rect = checkbox.rect;
-            if checkbox.changed() {
-                *toggle = Some((index, checked));
+            section_icon_cell(
+                ui,
+                process_icon(queued.kind),
+                if is_export_type { true } else { queued.enabled },
+            );
+            if !is_export_type {
+                let checkbox = ui
+                    .add_enabled_ui(block_reason.is_none(), |ui| ui.checkbox(&mut checked, ""))
+                    .inner;
+                let checkbox = if let Some(reason) = block_reason {
+                    checkbox.on_disabled_hover_text(reason)
+                } else {
+                    checkbox.on_hover_text("Enable or disable this process")
+                };
+                checkbox_rect = checkbox.rect;
+                if checkbox.changed() {
+                    *toggle = Some((index, checked));
+                }
             }
             ui.label(section_title(queued.kind.name()));
             if !expanded {
                 ui.label(muted(self.process_summary(queued.kind)))
                     .on_hover_text(queued.kind.description());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let response = ui.small_button("✕").on_hover_text("Remove this process");
-                remove_rect = response.rect;
-                if response.clicked() {
-                    *remove = Some(index);
-                }
-            });
+            if !is_export_type {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let response = ui.small_button("✕").on_hover_text("Remove this process");
+                    remove_rect = response.rect;
+                    if response.clicked() {
+                        *remove = Some(index);
+                    }
+                });
+            }
         });
         let header_active_pos = |pos: egui::Pos2| {
             header.response.rect.contains(pos)
@@ -183,9 +278,10 @@ impl PhotoPressApp {
             match queued.kind {
                 ProcessKind::Compression => self.compression_settings(ui),
                 ProcessKind::Watermark => self.watermark_settings(ui),
-                ProcessKind::FilterFavorites
+                ProcessKind::ExportProcessed
                 | ProcessKind::CloneSubdirectory
-                | ProcessKind::MoveToSubdirectory => {}
+                | ProcessKind::MoveSubdirectory => self.export_type_settings(ui, queued.kind),
+                ProcessKind::FilterFavorites => {}
             }
         });
     }
@@ -209,9 +305,10 @@ impl PhotoPressApp {
         match kind {
             ProcessKind::Compression => self.compression_summary(),
             ProcessKind::Watermark => self.watermark_summary(),
-            ProcessKind::FilterFavorites
+            ProcessKind::ExportProcessed
             | ProcessKind::CloneSubdirectory
-            | ProcessKind::MoveToSubdirectory => String::new(),
+            | ProcessKind::MoveSubdirectory => self.export_type_summary(kind),
+            ProcessKind::FilterFavorites => String::new(),
         }
     }
 }
@@ -221,6 +318,8 @@ fn process_icon(kind: ProcessKind) -> &'static str {
         ProcessKind::Compression => ICON_COMPRESSION,
         ProcessKind::Watermark => ICON_WATERMARK,
         ProcessKind::FilterFavorites => ICON_FILTER_FAVORITES,
-        ProcessKind::CloneSubdirectory | ProcessKind::MoveToSubdirectory => ICON_OUTPUT,
+        ProcessKind::ExportProcessed
+        | ProcessKind::CloneSubdirectory
+        | ProcessKind::MoveSubdirectory => ICON_OUTPUT,
     }
 }

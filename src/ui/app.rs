@@ -58,6 +58,7 @@ pub struct PhotoPressApp {
     pub(crate) watermark_library: Vec<WatermarkEntry>,
     pub(crate) icon_texture: Option<egui::TextureHandle>,
     pub(crate) options: Options,
+    pub(crate) saved_processing_state: Option<(bool, bool)>,
     pub(crate) process_queue: ProcessQueue,
     pub(crate) favorites: Favorites,
     pub(crate) last_source_folder: Option<PathBuf>,
@@ -95,14 +96,9 @@ impl PhotoPressApp {
             process_queue.push(ProcessKind::FilterFavorites);
             process_queue.set_kind_enabled(ProcessKind::FilterFavorites, true);
         }
-        if settings.options.clone.clone_enabled {
-            process_queue.push(ProcessKind::CloneSubdirectory);
-            process_queue.set_kind_enabled(ProcessKind::CloneSubdirectory, true);
-        }
-        if settings.options.relocate.move_enabled {
-            process_queue.push(ProcessKind::MoveToSubdirectory);
-            process_queue.set_kind_enabled(ProcessKind::MoveToSubdirectory, true);
-        }
+        process_queue.set_export_type_kind(ProcessKind::from_export_type(
+            settings.options.export_type,
+        ));
         let mut app = Self {
             source_dir: None,
             thumbnail_worker: spawn_thumbnail_worker(cc.egui_ctx.clone()),
@@ -132,6 +128,7 @@ impl PhotoPressApp {
             watermark_library: Vec::new(),
             icon_texture: load_icon_texture(&cc.egui_ctx),
             options: settings.options.clone(),
+            saved_processing_state: None,
             process_queue,
             favorites: Favorites::load(),
             last_source_folder: settings.last_source_folder.clone(),
@@ -323,8 +320,6 @@ impl eframe::App for PhotoPressApp {
                         self.source_section(ui);
                         ui.add_space(10.0);
                         self.process_queue_section(ui);
-                        ui.add_space(10.0);
-                        self.output_section(ui);
                         ui.add_space(8.0);
                     });
             });

@@ -3,7 +3,7 @@ use std::fs;
 use anyhow::{Context, Result};
 use image::{DynamicImage, RgbaImage};
 
-use crate::domain::options::ValidatedOptions;
+use crate::domain::options::{ExportType, ValidatedOptions};
 use crate::domain::plan::{Job, RenderPlan};
 use crate::imaging::{decode, encode, gpu, transform, watermark};
 
@@ -85,11 +85,11 @@ pub fn process_job(
 /// Copies the original file byte for byte into its destination, preserving
 /// metadata and without decoding or re-encoding.
 pub fn clone_job(job: &Job, options: &ValidatedOptions) -> Result<Outcome> {
-    if job.output.exists() && !options.output.overwrite {
+    if job.output.exists() && !options.clone_output.overwrite {
         return Ok(Outcome::Skipped);
     }
-    if !options.clone.clone_enabled {
-        anyhow::bail!("clone in subdirectory is not enabled");
+    if options.export_type != ExportType::CloneSubdirectory {
+        anyhow::bail!("clone export type is not selected");
     }
     if let Some(parent) = job.output.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -108,11 +108,11 @@ pub fn clone_job(job: &Job, options: &ValidatedOptions) -> Result<Outcome> {
 /// it from the source location. Falls back to copy + delete when rename is not
 /// possible (for example across filesystems).
 pub fn move_job(job: &Job, options: &ValidatedOptions) -> Result<Outcome> {
-    if job.output.exists() && !options.output.overwrite {
+    if job.output.exists() && !options.move_output.overwrite {
         return Ok(Outcome::Skipped);
     }
-    if !options.relocate.move_enabled {
-        anyhow::bail!("move to subdirectory is not enabled");
+    if options.export_type != ExportType::MoveSubdirectory {
+        anyhow::bail!("move export type is not selected");
     }
     if let Some(parent) = job.output.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -138,7 +138,7 @@ pub fn move_job(job: &Job, options: &ValidatedOptions) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::options::{ExifMode, Options, OutputFormat};
+    use crate::domain::options::{ExifMode, ExportType, Options, OutputFormat};
     use crate::imaging::decode;
     use image::{Rgb, RgbImage, Rgba, RgbaImage};
     use img_parts::ImageEXIF;
@@ -400,7 +400,7 @@ mod tests {
 
         let mut options = Options::default();
         options.compression.compression_enabled = false;
-        options.clone.clone_enabled = true;
+        options.export_type = ExportType::CloneSubdirectory;
         let options = validated(options);
 
         assert_eq!(clone_job(&job, &options).unwrap(), Outcome::Processed);
@@ -417,8 +417,8 @@ mod tests {
 
         let mut options = Options::default();
         options.compression.compression_enabled = false;
-        options.clone.clone_enabled = true;
-        options.output.overwrite = false;
+        options.export_type = ExportType::CloneSubdirectory;
+        options.clone_output.overwrite = false;
         let options = validated(options);
 
         assert_eq!(clone_job(&job, &options).unwrap(), Outcome::Skipped);
@@ -434,7 +434,7 @@ mod tests {
 
         let mut options = Options::default();
         options.compression.compression_enabled = false;
-        options.relocate.move_enabled = true;
+        options.export_type = ExportType::MoveSubdirectory;
         let options = validated(options);
 
         assert_eq!(move_job(&job, &options).unwrap(), Outcome::Processed);
@@ -453,7 +453,7 @@ mod tests {
 
         let mut options = Options::default();
         options.compression.compression_enabled = false;
-        options.relocate.move_enabled = true;
+        options.export_type = ExportType::MoveSubdirectory;
         let options = validated(options);
 
         assert_eq!(move_job(&job, &options).unwrap(), Outcome::Processed);
@@ -471,8 +471,8 @@ mod tests {
 
         let mut options = Options::default();
         options.compression.compression_enabled = false;
-        options.relocate.move_enabled = true;
-        options.output.overwrite = false;
+        options.export_type = ExportType::MoveSubdirectory;
+        options.move_output.overwrite = false;
         let options = validated(options);
 
         assert_eq!(move_job(&job, &options).unwrap(), Outcome::Skipped);

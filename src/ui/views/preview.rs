@@ -123,7 +123,7 @@ impl PhotoPressApp {
         let target = list.jobs[list.index].clone();
 
         let needs_reload = self.preview.as_ref().is_none_or(|preview| {
-            preview.path != target || preview.base_exif_mode != self.options.output.exif_mode
+            preview.path != target || preview.base_exif_mode != self.options.active_exif_mode()
         });
         let render_changed = self.preview.as_ref().is_some_and(|preview| {
             preview.options != self.options || preview.watermark_path != watermark_path
@@ -139,7 +139,7 @@ impl PhotoPressApp {
         }
         let request_key = PreviewRequestKey {
             path: target.clone(),
-            exif_mode: self.options.output.exif_mode,
+            exif_mode: self.options.active_exif_mode(),
             options: self.options.clone(),
             watermark_path: watermark_path.clone(),
         };
@@ -151,7 +151,7 @@ impl PhotoPressApp {
         self.preview_worker.send(PreviewRequest {
             generation: self.preview_generation,
             path: target,
-            exif_mode: self.options.output.exif_mode,
+            exif_mode: self.options.active_exif_mode(),
             options: self.options.clone(),
             watermark_image,
             watermark_path,
@@ -169,7 +169,7 @@ impl PhotoPressApp {
         let target = self.preview_list.as_ref().and_then(|list| {
             list.jobs
                 .get(list.index)
-                .map(|path| (path.clone(), self.options.output.exif_mode))
+                .map(|path| (path.clone(), self.options.active_exif_mode()))
         });
         if self.preview_prefetch_target != target {
             self.preview_prefetch_target = target.clone();
@@ -296,14 +296,14 @@ impl PhotoPressApp {
     }
 
     fn current_scan_key(&self) -> Option<PreviewScanKey> {
-        if validate_subfolder(&self.options.output.subfolder).is_err() {
+        if validate_subfolder(self.options.active_subfolder()).is_err() {
             return None;
         }
         let source = self.source_dir.clone()?;
         Some(PreviewScanKey {
             source,
-            recursive: self.options.output.recursive,
-            subfolder: self.options.output.subfolder.trim().to_string(),
+            recursive: self.options.active_recursive(),
+            subfolder: self.options.active_subfolder().trim().to_string(),
         })
     }
 
@@ -321,7 +321,7 @@ impl PhotoPressApp {
             let Some((index, current_path)) = current else {
                 continue;
             };
-            if result.path != current_path || result.exif_mode != self.options.output.exif_mode {
+            if result.path != current_path || result.exif_mode != self.options.active_exif_mode() {
                 continue;
             }
             let current_watermark_path = self.active_watermark().map(|(_, path)| path);
@@ -394,7 +394,7 @@ impl PhotoPressApp {
         let list = self.preview_list.as_ref()?;
         let target = list.jobs.get(list.index)?;
         let preview = self.preview.as_ref()?;
-        if preview.path == *target && preview.base_exif_mode == self.options.output.exif_mode {
+        if preview.path == *target && preview.base_exif_mode == self.options.active_exif_mode() {
             Some(preview)
         } else {
             None

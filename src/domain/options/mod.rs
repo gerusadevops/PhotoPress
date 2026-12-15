@@ -1,18 +1,16 @@
-mod clone;
 mod compression;
+mod export;
 mod filter;
 mod output;
-mod relocate;
 mod watermark;
 
 use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
-pub use clone::CloneOptions;
 pub use compression::{CompressionOptions, OutputFormat};
+pub use export::{CloneOutputOptions, ExportType, MoveOutputOptions};
 pub use filter::FilterOptions;
-pub use relocate::MoveOptions;
 pub use output::{ExifMode, Naming, OutputOptions, validate_subfolder};
 pub use watermark::{Position, SizeMode, WatermarkOptions, WatermarkSize};
 
@@ -30,11 +28,10 @@ pub struct Options {
     #[serde(flatten)]
     pub filter: FilterOptions,
     #[serde(flatten)]
-    pub clone: CloneOptions,
-    #[serde(flatten)]
-    pub relocate: MoveOptions,
-    #[serde(flatten)]
     pub output: OutputOptions,
+    pub export_type: ExportType,
+    pub clone_output: CloneOutputOptions,
+    pub move_output: MoveOutputOptions,
 }
 
 impl Default for Options {
@@ -43,9 +40,10 @@ impl Default for Options {
             compression: CompressionOptions::default(),
             watermark: WatermarkOptions::default(),
             filter: FilterOptions::default(),
-            clone: CloneOptions::default(),
-            relocate: MoveOptions::default(),
             output: OutputOptions::default(),
+            export_type: ExportType::ProcessedImages,
+            clone_output: CloneOutputOptions::default(),
+            move_output: MoveOutputOptions::default(),
         }
     }
 }
@@ -59,10 +57,51 @@ impl Options {
         self.compression.compression_enabled || self.watermark.watermark_enabled
     }
 
-    /// Clone/Move in subdirectory are export procedures on their own even
-    /// though they do not render pixels.
+    /// Relocation export types work on their own; processed export needs at
+    /// least one image-processing stage.
     pub fn has_export_work(&self) -> bool {
-        self.has_work() || self.clone.clone_enabled || self.relocate.move_enabled
+        self.export_type.is_relocation() || self.has_work()
+    }
+
+    pub fn active_subfolder(&self) -> &str {
+        match self.export_type {
+            ExportType::ProcessedImages => &self.output.subfolder,
+            ExportType::CloneSubdirectory => &self.clone_output.subfolder,
+            ExportType::MoveSubdirectory => &self.move_output.subfolder,
+        }
+    }
+
+    pub fn active_recursive(&self) -> bool {
+        match self.export_type {
+            ExportType::ProcessedImages => self.output.recursive,
+            ExportType::CloneSubdirectory => self.clone_output.recursive,
+            ExportType::MoveSubdirectory => self.move_output.recursive,
+        }
+    }
+
+    pub fn active_naming(&self) -> Naming {
+        match self.export_type {
+            ExportType::ProcessedImages => self.output.naming,
+            ExportType::CloneSubdirectory => self.clone_output.naming,
+            ExportType::MoveSubdirectory => self.move_output.naming,
+        }
+    }
+
+    pub fn active_overwrite(&self) -> bool {
+        match self.export_type {
+            ExportType::ProcessedImages => self.output.overwrite,
+            ExportType::CloneSubdirectory => self.clone_output.overwrite,
+            ExportType::MoveSubdirectory => self.move_output.overwrite,
+        }
+    }
+
+    /// Relocation copies/moves keep the original EXIF untouched and preview the
+    /// original orientation.
+    pub fn active_exif_mode(&self) -> ExifMode {
+        match self.export_type {
+            ExportType::ProcessedImages => self.output.exif_mode,
+            ExportType::CloneSubdirectory | ExportType::MoveSubdirectory => ExifMode::Preserve,
+        }
     }
 
     /// Compression defines the output quality for lossy formats; watermark-only
@@ -93,7 +132,7 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        validate_subfolder(&self.output.subfolder)
+        validate_subfolder(self.active_subfolder())
     }
 }
 
@@ -143,8 +182,7 @@ mod tests {
         assert_eq!(opts.compression.max_side_px, 2048);
         assert!(!opts.watermark.watermark_enabled);
         assert!(!opts.filter.filter_favorites_enabled);
-        assert!(!opts.clone.clone_enabled);
-        assert!(!opts.relocate.move_enabled);
+        assert_eq!(opts.export_type, ExportType::ProcessedImages);
         assert_eq!(opts.output.subfolder, "watermarked");
         assert_eq!(opts.output.naming, Naming::Same);
         assert!(opts.output.recursive);
@@ -152,6 +190,8 @@ mod tests {
         assert_eq!(opts.compression.format, OutputFormat::Jpeg);
         assert_eq!(opts.output.exif_mode, ExifMode::Preserve);
         assert!(opts.output.overwrite);
+        assert_eq!(opts.clone_output.subfolder, "cloned");
+        assert_eq!(opts.move_output.subfolder, "moved");
     }
 
     #[test]
@@ -196,14 +236,11 @@ mod tests {
         };
         assert!(!opts.has_work());
         assert!(!opts.has_export_work());
-        opts.clone.clone_enabled = true;
+        opts.export_type = ExportType::CloneSubdirectory;
         assert!(!opts.has_work());
         assert!(opts.has_export_work());
-        opts.clone.clone_enabled = false;
-        opts.relocate.move_enabled = true;
-        assert!(!opts.has_work());
-        assert!(opts.has_export_work());
-        opts.relocate.move_enabled = false;
+        opts.export_type = ExportType::ProcessedImages;
+        assert!(!opts.has_export_work());
         opts.watermark.watermark_enabled = true;
         assert!(opts.has_work());
         opts.watermark.watermark_enabled = false;
@@ -241,8 +278,7 @@ mod tests {
         assert_eq!(opts.compression.max_side_px, 2048);
         assert_eq!(opts.compression.format, OutputFormat::Jpeg);
         assert!(!opts.filter.filter_favorites_enabled);
-        assert!(!opts.clone.clone_enabled);
-        assert!(!opts.relocate.move_enabled);
+        assert_eq!(opts.export_type, ExportType::ProcessedImages);
     }
 
     #[test]
@@ -253,12 +289,11 @@ mod tests {
         assert_eq!(json["subfolder"], "watermarked");
         assert_eq!(json["position"], "bottom_right");
         assert_eq!(json["filter_favorites_enabled"], false);
-        assert_eq!(json["clone_enabled"], false);
-        assert_eq!(json["move_enabled"], false);
+        assert_eq!(json["export_type"], "processed_images");
+        assert_eq!(json["clone_output"]["subfolder"], "cloned");
+        assert_eq!(json["move_output"]["subfolder"], "moved");
         assert!(json.get("compression").is_none());
         assert!(json.get("filter").is_none());
-        assert!(json.get("clone").is_none());
-        assert!(json.get("relocate").is_none());
         assert!(json.get("output").is_none());
     }
 
@@ -267,5 +302,31 @@ mod tests {
         let mut opts = Options::default();
         opts.output.subfolder = "../escape".to_string();
         assert!(ValidatedOptions::new(opts).is_err());
+    }
+
+    #[test]
+    fn active_export_settings_follow_the_selected_export_type() {
+        let mut opts = Options::default();
+        opts.output.subfolder = "processed".to_string();
+        opts.output.recursive = false;
+        opts.output.naming = Naming::Suffix;
+        opts.clone_output.subfolder = "cloned".to_string();
+        opts.clone_output.naming = Naming::Prefix;
+        opts.move_output.subfolder = "moved".to_string();
+        opts.move_output.overwrite = false;
+
+        assert_eq!(opts.active_subfolder(), "processed");
+        assert_eq!(opts.active_naming(), Naming::Suffix);
+        assert!(!opts.active_recursive());
+
+        opts.export_type = ExportType::CloneSubdirectory;
+        assert_eq!(opts.active_subfolder(), "cloned");
+        assert_eq!(opts.active_naming(), Naming::Prefix);
+        assert_eq!(opts.active_exif_mode(), ExifMode::Preserve);
+        assert!(opts.has_export_work());
+
+        opts.export_type = ExportType::MoveSubdirectory;
+        assert_eq!(opts.active_subfolder(), "moved");
+        assert!(!opts.active_overwrite());
     }
 }

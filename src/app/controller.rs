@@ -8,7 +8,7 @@ use image::RgbaImage;
 
 use crate::app::batch::{self, BatchEvent};
 use crate::app::scan;
-use crate::domain::options::{Options, ValidatedOptions};
+use crate::domain::options::{ExportType, Options, ValidatedOptions};
 use crate::domain::plan::Job;
 use crate::infra::favorites::Favorites;
 use crate::infra::library;
@@ -36,25 +36,22 @@ impl AppController {
         let validated = ValidatedOptions::from_ref(options)?;
         if !validated.has_export_work() {
             return Err(
-                "Enable at least one stage: Compression, Watermark, Clone in subdirectory or Move to subdirectory."
+                "Enable at least one image processing stage: Compression or Watermark."
                     .to_string(),
             );
         }
-        if validated.watermark.watermark_enabled && watermark.is_none() {
+        if validated.export_type == ExportType::ProcessedImages
+            && validated.watermark.watermark_enabled
+            && watermark.is_none()
+        {
             return Err("Choose a watermark image first.".to_string());
         }
         let filter = validated
             .filter
             .filter_favorites_enabled
             .then_some(favorites);
-        let jobs = if validated.relocate.move_enabled {
-            scan::collect_move_jobs(source, &validated, filter)
-        } else if validated.clone.clone_enabled {
-            scan::collect_clone_jobs(source, &validated, filter)
-        } else {
-            scan::collect_jobs(source, &validated, filter)
-        }
-        .map_err(|error| format!("Cannot read the folder: {error}"))?;
+        let jobs = scan::collect_jobs(source, &validated, filter)
+            .map_err(|error| format!("Cannot read the folder: {error}"))?;
         if jobs.is_empty() {
             return Err(if validated.filter.filter_favorites_enabled {
                 "No favorite JPG files found in the selected folder.".to_string()
@@ -64,7 +61,7 @@ impl AppController {
         }
 
         let total = jobs.len();
-        let output_dir = source.join(validated.output.subfolder.trim());
+        let output_dir = source.join(validated.active_subfolder().trim());
         let (sender, receiver) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         batch::spawn(jobs, watermark, validated, Arc::clone(&cancel), sender);

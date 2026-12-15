@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, RichText};
 
-use crate::domain::options::validate_subfolder;
+use crate::domain::options::{ExportType, validate_subfolder};
 use crate::ui::app::PhotoPressApp;
 use crate::ui::format::{estimate_folder_output, format_bytes, percent_change};
 use crate::ui::state::{Notice, Running};
@@ -21,8 +21,10 @@ impl PhotoPressApp {
                 .is_some_and(|stats| stats.files > 0);
         self.source_dir.is_some()
             && self.options.has_export_work()
-            && validate_subfolder(&self.options.output.subfolder).is_ok()
-            && (!self.options.watermark.watermark_enabled || self.active_watermark().is_some())
+            && validate_subfolder(self.options.active_subfolder()).is_ok()
+            && (self.options.export_type.is_relocation()
+                || !self.options.watermark.watermark_enabled
+                || self.active_watermark().is_some())
             && has_favorites_to_export
     }
 
@@ -31,14 +33,16 @@ impl PhotoPressApp {
             .source_dir
             .clone()
             .ok_or("Choose a source folder first.")?;
-        validate_subfolder(&self.options.output.subfolder)?;
+        validate_subfolder(self.options.active_subfolder())?;
         if !self.options.has_export_work() {
             return Err(
-                "Enable at least one stage: Compression, Watermark, Clone in subdirectory or Move to subdirectory."
+                "Enable at least one image processing stage: Compression or Watermark."
                     .to_string(),
             );
         }
-        let watermark = if self.options.watermark.watermark_enabled {
+        let watermark = if self.options.export_type == ExportType::ProcessedImages
+            && self.options.watermark.watermark_enabled
+        {
             Some(
                 self.active_watermark()
                     .map(|(watermark, _)| watermark)
@@ -124,26 +128,27 @@ impl PhotoPressApp {
             });
 
         let ready = can_process && !running && !starting;
-        let relocation_text = if self.options.clone.clone_enabled || self.options.relocate.move_enabled {
-            let label = if self.options.clone.clone_enabled {
-                "Duplicate"
-            } else {
-                "Move"
-            };
-            self.folder_stats
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .filter(|stats| stats.files > 0 || filter_favorites)
-                .map(|stats| {
-                    let files = if stats.files == 1 {
-                        "1 file".to_string()
-                    } else {
-                        format!("{} files", stats.files)
-                    };
-                    format!("{label}: {files} + {}", format_bytes(stats.total_bytes))
-                })
-        } else {
-            None
+        let relocation_text = match self.options.export_type {
+            ExportType::ProcessedImages => None,
+            ExportType::CloneSubdirectory | ExportType::MoveSubdirectory => {
+                let label = if self.options.export_type == ExportType::CloneSubdirectory {
+                    "Duplicate"
+                } else {
+                    "Move"
+                };
+                self.folder_stats
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .filter(|stats| stats.files > 0 || filter_favorites)
+                    .map(|stats| {
+                        let files = if stats.files == 1 {
+                            "1 file".to_string()
+                        } else {
+                            format!("{} files", stats.files)
+                        };
+                        format!("{label}: {files} + {}", format_bytes(stats.total_bytes))
+                    })
+            }
         };
 
         ui.horizontal(|ui| {

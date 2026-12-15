@@ -1,8 +1,0 @@
-use serde::{Deserialize, Serialize};
-
-/// Optional procedure that moves the original files into the output subfolder.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MoveOptions {
-    pub move_enabled: bool,
-}
