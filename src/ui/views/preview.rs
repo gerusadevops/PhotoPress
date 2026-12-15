@@ -20,6 +20,10 @@ const THUMB_IDLE_DELAY: Duration = Duration::from_millis(100);
 
 impl PhotoPressApp {
     pub(crate) fn update_preview(&mut self, ctx: &egui::Context) {
+        let key_step = arrow_navigation_delta(ctx);
+        if key_step != 0 {
+            self.step_preview(ctx, key_step);
+        }
         if validate_subfolder(&self.options.output.subfolder).is_err() {
             self.preview = None;
             self.preview_list = None;
@@ -563,7 +567,9 @@ fn order_center_out(visible: &mut [(usize, f32)], viewport_center_x: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::order_center_out;
+    use eframe::egui;
+
+    use super::{arrow_navigation_delta, order_center_out};
 
     #[test]
     fn center_out_order_loads_center_items_first() {
@@ -572,4 +578,48 @@ mod tests {
         let order: Vec<usize> = items.iter().map(|(index, _)| *index).collect();
         assert_eq!(order, vec![2, 3, 1, 4, 0]);
     }
+
+    fn arrow_input(key: egui::Key) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn arrow_keys_navigate_preview() {
+        let ctx = egui::Context::default();
+        let mut delta = 0;
+        let mut output = ctx.run_pass(arrow_input(egui::Key::ArrowRight), |ctx| {
+            delta = arrow_navigation_delta(ctx);
+        });
+        output.textures_delta.clear();
+        assert_eq!(delta, 1);
+
+        let mut delta = 0;
+        let mut output = ctx.run_pass(arrow_input(egui::Key::ArrowLeft), |ctx| {
+            delta = arrow_navigation_delta(ctx);
+        });
+        output.textures_delta.clear();
+        assert_eq!(delta, -1);
+    }
+}
+
+/// Converts left/right arrow key presses (including key repeat) into a preview
+/// step. Keys are left alone while a text field is focused.
+fn arrow_navigation_delta(ctx: &egui::Context) -> isize {
+    if ctx.text_edit_focused() {
+        return 0;
+    }
+    ctx.input_mut(|input| {
+        let backward = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+        let forward = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+        forward as isize - backward as isize
+    })
 }
