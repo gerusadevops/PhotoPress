@@ -1,22 +1,27 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
+use super::timeline_ruler::{RULER_GAP, RULER_HEIGHT, paint_timeline_ruler};
 use crate::domain::options::validate_subfolder;
+use crate::domain::timeline::{BURST_GAP_SECONDS, PhotoTime, TimelineEntry, detect_bursts};
 use crate::ui::app::PhotoPressApp;
 use crate::ui::state::{
-    Preview, PreviewList, PreviewRequestKey, PreviewScanKey, ThumbState, step_index,
+    Preview, PreviewList, PreviewRequestKey, PreviewScanKey, ThumbState, TimelineCache,
+    TimelineCacheKey, TimelineMarker, TimelineSnapshot, step_index,
 };
 use crate::ui::theme::{COLOR_ACCENT, COLOR_BORDER, COLOR_ERROR, COLOR_LABEL, COLOR_SURFACE_DARK};
 use crate::ui::widgets::muted;
-use crate::ui::workers::{FolderScanRequest, PreviewRequest, ThumbnailRequest};
+use crate::ui::workers::{FolderScanRequest, PreviewRequest, ThumbnailRequest, TimelineRequest};
 
 const THUMB_DISPLAY: f32 = 32.0;
 const THUMB_GAP: f32 = 4.0;
 const THUMB_STRIDE: f32 = THUMB_DISPLAY + THUMB_GAP;
 const FAVORITE_MARKER_SIZE: f32 = 9.0;
-const THUMB_STRIP_HEIGHT: f32 = 38.0;
+const THUMB_STRIP_HEIGHT: f32 = THUMB_DISPLAY + 6.0;
+const TIMELINE_SECTION_HEIGHT: f32 = RULER_HEIGHT + RULER_GAP + THUMB_STRIP_HEIGHT;
 const THUMB_IDLE_DELAY: Duration = Duration::from_millis(100);
 const PREVIEW_MIN_ZOOM: f32 = 1.0;
 const PREVIEW_MAX_ZOOM: f32 = 4.0;
@@ -61,6 +66,8 @@ impl PhotoPressApp {
                 self.thumbnails.states.clear();
                 self.thumbnail_worker.cancel();
                 self.thumbnails.generation = self.thumbnails.generation.wrapping_add(1);
+                self.thumbnails.timeline_cache = None;
+                self.timeline_generation = self.timeline_generation.wrapping_add(1);
                 self.preview_generation = self.preview_generation.wrapping_add(1);
                 self.preview_scan_generation = self.preview_scan_generation.wrapping_add(1);
                 self.pending_preview_scan = Some(scan_key.clone());
@@ -156,9 +163,13 @@ impl PhotoPressApp {
                 continue;
             }
             let scan_key = result.scan_key;
-            self.preview_list = Some(match result.result {
+            let mut timeline_paths = None;
+            let preview_list = match result.result {
                 Ok(output) => {
                     let failed = vec![false; output.jobs.len()];
+                    if !output.jobs.is_empty() {
+                        timeline_paths = Some(output.jobs.clone());
+                    }
                     PreviewList {
                         scan_key,
                         jobs: output.jobs,
@@ -167,6 +178,7 @@ impl PhotoPressApp {
                         load_failed: false,
                         failed,
                         favorite_flags: Arc::new(output.favorite_flags),
+                        times: None,
                     }
                 }
                 Err(error) => PreviewList {
@@ -177,8 +189,32 @@ impl PhotoPressApp {
                     load_failed: true,
                     failed: Vec::new(),
                     favorite_flags: Arc::new(Vec::new()),
+                    times: None,
                 },
-            });
+            };
+            self.preview_list = Some(preview_list);
+            self.thumbnails.timeline_cache = None;
+            if let Some(paths) = timeline_paths {
+                self.timeline_generation = self.timeline_generation.wrapping_add(1);
+                self.timeline_worker.send(TimelineRequest {
+                    generation: self.timeline_generation,
+                    paths,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn drain_timeline_results(&mut self) {
+        while let Ok(result) = self.timeline_worker.try_recv() {
+            if result.generation != self.timeline_generation {
+                continue;
+            }
+            let Some(list) = self.preview_list.as_mut() else {
+                continue;
+            };
+            list.times = Some(Arc::new(result.times));
+            self.thumbnails.timeline_revision = self.thumbnails.timeline_revision.wrapping_add(1);
+            self.thumbnails.timeline_cache = None;
         }
     }
 
@@ -374,10 +410,15 @@ impl PhotoPressApp {
         } else {
             (current < len).then_some(current)
         };
+        let timeline_snapshot =
+            self.timeline_snapshot(len, current, favorites_only, filter_favorites);
+        let mut ruler_clicked = None;
+        let content_height = RULER_HEIGHT + RULER_GAP + THUMB_DISPLAY;
+        let thumbs_offset_y = RULER_HEIGHT + RULER_GAP;
 
         let output = egui::ScrollArea::horizontal()
             .id_salt(("thumbnail-strip", generation))
-            .max_height(THUMB_STRIP_HEIGHT)
+            .max_height(TIMELINE_SECTION_HEIGHT)
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 let origin = ui.cursor().min;
@@ -386,13 +427,26 @@ impl PhotoPressApp {
                 } else {
                     total as f32 * THUMB_STRIDE - THUMB_GAP
                 };
-                ui.allocate_space(egui::vec2(total_width, THUMB_DISPLAY));
+                ui.allocate_space(egui::vec2(total_width, content_height));
 
+                ruler_clicked = paint_timeline_ruler(
+                    ui,
+                    origin,
+                    viewport,
+                    total_width,
+                    timeline_snapshot.as_ref(),
+                    current,
+                    THUMB_STRIDE,
+                    THUMB_DISPLAY,
+                    true,
+                );
+
+                let thumbs_origin = origin + egui::vec2(0.0, thumbs_offset_y);
                 if let Some(pos) = current_pos
                     && self.thumbnails.last_centered != Some(current)
                 {
                     let rect = egui::Rect::from_min_size(
-                        origin + egui::vec2(pos as f32 * THUMB_STRIDE, 0.0),
+                        thumbs_origin + egui::vec2(pos as f32 * THUMB_STRIDE, 0.0),
                         egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
                     );
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
@@ -404,7 +458,7 @@ impl PhotoPressApp {
                     return;
                 }
                 let visible_rect = egui::Rect::from_min_size(
-                    origin + egui::vec2(range.start as f32 * THUMB_STRIDE, 0.0),
+                    thumbs_origin + egui::vec2(range.start as f32 * THUMB_STRIDE, 0.0),
                     egui::vec2(
                         (range.end - range.start) as f32 * THUMB_STRIDE - THUMB_GAP,
                         THUMB_DISPLAY,
@@ -561,12 +615,62 @@ impl PhotoPressApp {
             }
         }
 
-        if let Some(index) = clicked {
+        if let Some(index) = clicked.or(ruler_clicked) {
             self.select_preview(&ctx, index);
         }
         if let Some(index) = favorite_toggled {
             self.toggle_favorite(index);
         }
+    }
+
+    fn timeline_snapshot(
+        &mut self,
+        len: usize,
+        current: usize,
+        favorites_only: bool,
+        filter_favorites: bool,
+    ) -> Option<TimelineSnapshot> {
+        let list = self.preview_list.as_ref()?;
+        let times = list.times.as_ref()?;
+        let key = TimelineCacheKey {
+            generation: self.thumbnails.generation,
+            timeline_revision: self.thumbnails.timeline_revision,
+            favorites_only,
+            filter_favorites,
+            current_key: if favorites_only || filter_favorites {
+                current
+            } else {
+                usize::MAX
+            },
+        };
+        if let Some(cache) = &self.thumbnails.timeline_cache
+            && cache.key == key
+        {
+            return Some(cache.snapshot.clone());
+        }
+
+        let folder_labels: Vec<Option<String>> = (0..len)
+            .map(|original| {
+                relative_folder(
+                    &list.scan_key.source,
+                    list.jobs.get(original).map(|path| path.as_path()),
+                )
+            })
+            .collect();
+        let snapshot = build_timeline_snapshot(
+            len,
+            current,
+            list.favorite_flags.as_slice(),
+            favorites_only,
+            filter_favorites,
+            times,
+            &folder_labels,
+        );
+        self.thumbnails.timeline_cache = Some(TimelineCache {
+            key,
+            snapshot: snapshot.clone(),
+        });
+        Some(snapshot)
     }
 
     fn request_thumbnails(&mut self, ordered: &[usize]) {
@@ -665,6 +769,7 @@ impl PhotoPressApp {
                 *flag = marked;
             }
         }
+        self.thumbnails.timeline_cache = None;
         self.favorites.save();
         if marked {
             self.set_filter_favorites(true);
@@ -728,7 +833,7 @@ impl PhotoPressApp {
                             let strip_width = ui.available_width();
                             if strip_width > THUMB_DISPLAY {
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(strip_width, THUMB_STRIP_HEIGHT),
+                                    egui::vec2(strip_width, TIMELINE_SECTION_HEIGHT),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         self.thumbnail_strip(ui, index, len);
@@ -889,6 +994,68 @@ impl PhotoPressApp {
     }
 }
 
+fn build_timeline_snapshot(
+    len: usize,
+    current: usize,
+    favorite_flags: &[bool],
+    favorites_only: bool,
+    filter_favorites: bool,
+    times: &[Option<PhotoTime>],
+    folder_labels: &[Option<String>],
+) -> TimelineSnapshot {
+    let display_indices: Vec<usize> = if favorites_only {
+        visible_thumbnail_indices(len, favorite_flags, current, true)
+    } else {
+        (0..len).collect()
+    };
+    let mut entries = Vec::new();
+    let mut originals = Vec::new();
+    let mut display_positions = Vec::new();
+    for (pos, &original) in display_indices.iter().enumerate() {
+        let eligible = !filter_favorites
+            || favorites_only
+            || favorite_flags.get(original).copied().unwrap_or(false)
+            || original == current;
+        if !eligible {
+            continue;
+        }
+        entries.push(TimelineEntry {
+            timestamp: times.get(original).copied().flatten(),
+            folder: folder_labels
+                .get(original)
+                .and_then(|label| label.as_deref()),
+        });
+        originals.push(original);
+        display_positions.push(pos);
+    }
+    let bursts = detect_bursts(&entries, BURST_GAP_SECONDS);
+    let markers: Vec<TimelineMarker> = bursts
+        .into_iter()
+        .map(|burst| TimelineMarker {
+            display_pos: display_positions[burst.start],
+            original_index: originals[burst.start],
+            burst_range: burst.start..burst.end,
+            start_time: burst.start_time,
+            end_time: burst.end_time,
+            day_start: burst.day_start,
+            folder_start: burst.folder_start,
+            folder: entries[burst.start].folder.map(str::to_owned),
+            count: burst.end - burst.start,
+        })
+        .collect();
+    TimelineSnapshot {
+        markers: Arc::new(markers),
+        eligible_originals: Arc::new(originals),
+    }
+}
+
+fn relative_folder(source: &Path, path: Option<&Path>) -> Option<String> {
+    let relative = path?.strip_prefix(source).ok()?;
+    let folder = relative.parent()?;
+    let label = folder.to_string_lossy().replace('\\', "/");
+    (!label.is_empty()).then_some(label)
+}
+
 /// Keeps the image centered along any axis where it fits, and prevents the
 /// edges from leaving gaps inside the viewport when zoomed in.
 fn clamp_preview_pan(
@@ -1022,11 +1189,12 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, clamp_preview_pan,
-        favorite_counter, favorite_toggle_pressed, next_favorite_index, order_center_out,
-        scroll_preview_pan, space_reset_pressed, visible_thumbnail_indices,
+        ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, build_timeline_snapshot,
+        clamp_preview_pan, favorite_counter, favorite_toggle_pressed, next_favorite_index,
+        order_center_out, scroll_preview_pan, space_reset_pressed, visible_thumbnail_indices,
         visible_thumbnail_range, zoom_preview_around,
     };
+    use crate::domain::timeline::PhotoTime;
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
@@ -1318,6 +1486,74 @@ mod tests {
 
         // Everything is loaded: wait for scroll.
         assert!(auto_prefetch_plan(20, |i| states[i]).is_empty());
+    }
+
+    fn photo_time(day: u8, hour: u8, minute: u8) -> Option<PhotoTime> {
+        PhotoTime::new(2026, 11, day, hour, minute, 0)
+    }
+
+    #[test]
+    fn timeline_recomputes_bursts_for_favorites_only_and_maps_display_positions() {
+        let times = [
+            photo_time(6, 9, 0),
+            photo_time(6, 9, 1),
+            photo_time(6, 9, 2),
+            photo_time(6, 9, 5),
+        ];
+        let favorites = [true, false, false, true];
+        let folders = [
+            Some("day1".to_string()),
+            Some("day1".to_string()),
+            Some("other".to_string()),
+            Some("day1".to_string()),
+        ];
+        let snapshot = build_timeline_snapshot(4, 0, &favorites, true, false, &times, &folders);
+        assert_eq!(snapshot.markers.len(), 1);
+        let marker = &snapshot.markers[0];
+        assert_eq!(marker.original_index, 0);
+        assert_eq!(marker.display_pos, 0);
+        assert_eq!(marker.count, 2);
+        // Recomputing with only visible favorites skips the hidden subfolder
+        // change, so both favorites stay in one burst.
+        assert_eq!(snapshot.eligible_originals.as_slice(), &[0, 3]);
+    }
+
+    #[test]
+    fn timeline_with_favorite_filter_keeps_markers_at_original_positions() {
+        let times = [
+            photo_time(6, 9, 0),
+            photo_time(6, 9, 1),
+            photo_time(6, 15, 0),
+        ];
+        let favorites = [true, false, true];
+        let folders = [None, None, None];
+        let snapshot = build_timeline_snapshot(3, 0, &favorites, false, true, &times, &folders);
+        assert_eq!(snapshot.markers.len(), 2);
+        assert_eq!(snapshot.markers[0].display_pos, 0);
+        assert_eq!(snapshot.markers[1].display_pos, 2);
+        assert_eq!(snapshot.markers[1].original_index, 2);
+    }
+
+    #[test]
+    fn timeline_marks_day_and_folder_changes() {
+        let times = [
+            photo_time(6, 9, 0),
+            photo_time(7, 9, 0),
+            photo_time(7, 9, 1),
+        ];
+        let folders = [
+            Some("day1".to_string()),
+            Some("day1".to_string()),
+            Some("day2".to_string()),
+        ];
+        let favorites = [false; 3];
+        let snapshot = build_timeline_snapshot(3, 0, &favorites, false, false, &times, &folders);
+        assert!(snapshot.markers[0].day_start);
+        assert!(snapshot.markers[0].folder_start);
+        assert!(snapshot.markers[1].day_start);
+        assert!(!snapshot.markers[1].folder_start);
+        assert!(!snapshot.markers[2].day_start);
+        assert!(snapshot.markers[2].folder_start);
     }
 }
 

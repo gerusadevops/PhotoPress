@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -8,6 +9,7 @@ use eframe::egui::{TextureHandle, Vec2};
 
 use crate::app::batch::BatchEvent;
 use crate::domain::options::{ExifMode, Options};
+use crate::domain::timeline::PhotoTime;
 
 pub const THUMB_EDGE: u32 = 64;
 
@@ -43,6 +45,41 @@ pub struct PreviewList {
     pub load_failed: bool,
     pub failed: Vec<bool>,
     pub favorite_flags: Arc<Vec<bool>>,
+    /// Capture times aligned with `jobs`; `None` while the background scan reads them.
+    pub times: Option<Arc<Vec<Option<PhotoTime>>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineMarker {
+    pub display_pos: usize,
+    pub original_index: usize,
+    pub burst_range: Range<usize>,
+    pub start_time: Option<PhotoTime>,
+    pub end_time: Option<PhotoTime>,
+    pub day_start: bool,
+    pub folder_start: bool,
+    pub folder: Option<String>,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimelineCacheKey {
+    pub generation: u64,
+    pub timeline_revision: u64,
+    pub favorites_only: bool,
+    pub filter_favorites: bool,
+    pub current_key: usize,
+}
+
+#[derive(Clone)]
+pub struct TimelineSnapshot {
+    pub markers: Arc<Vec<TimelineMarker>>,
+    pub eligible_originals: Arc<Vec<usize>>,
+}
+
+pub struct TimelineCache {
+    pub key: TimelineCacheKey,
+    pub snapshot: TimelineSnapshot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +145,9 @@ pub struct Thumbnails {
     pub last_scroll_at: Option<Instant>,
     /// Load visible thumbnails without waiting for the idle delay (first open).
     pub immediate_load: bool,
+    /// Incremented whenever a new timeline (capture times) becomes available.
+    pub timeline_revision: u64,
+    pub timeline_cache: Option<TimelineCache>,
 }
 
 impl Thumbnails {
@@ -121,6 +161,8 @@ impl Thumbnails {
             last_scroll_offset: None,
             last_scroll_at: None,
             immediate_load: false,
+            timeline_revision: 0,
+            timeline_cache: None,
         }
     }
 }

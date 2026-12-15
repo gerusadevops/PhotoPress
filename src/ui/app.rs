@@ -19,8 +19,8 @@ use crate::ui::state::{
 use crate::ui::theme::{COLOR_TITLE, FONT_TITLE, configure_appearance};
 use crate::ui::workers::{
     FolderScanWorker, FolderStatsWorker, PreviewWorker, StartBatchWorker, ThumbnailWorker,
-    spawn_folder_scan_worker, spawn_folder_stats_worker, spawn_preview_worker,
-    spawn_start_batch_worker, spawn_thumbnail_worker,
+    TimelineWorker, spawn_folder_scan_worker, spawn_folder_stats_worker, spawn_preview_worker,
+    spawn_start_batch_worker, spawn_thumbnail_worker, spawn_timeline_worker,
 };
 
 const OPTIONS_PANEL_ID: &str = "options-panel";
@@ -39,6 +39,8 @@ pub struct PhotoPressApp {
     pub(crate) preview_scan_worker: FolderScanWorker,
     pub(crate) preview_scan_generation: u64,
     pub(crate) pending_preview_scan: Option<PreviewScanKey>,
+    pub(crate) timeline_worker: TimelineWorker,
+    pub(crate) timeline_generation: u64,
     pub(crate) stats_worker: FolderStatsWorker,
     pub(crate) stats_generation: u64,
     pub(crate) stats_pending: bool,
@@ -100,6 +102,8 @@ impl PhotoPressApp {
             preview_scan_worker: spawn_folder_scan_worker(cc.egui_ctx.clone()),
             preview_scan_generation: 0,
             pending_preview_scan: None,
+            timeline_worker: spawn_timeline_worker(cc.egui_ctx.clone()),
+            timeline_generation: 0,
             stats_worker: spawn_folder_stats_worker(cc.egui_ctx.clone()),
             stats_generation: 0,
             stats_pending: false,
@@ -235,6 +239,7 @@ impl eframe::App for PhotoPressApp {
         self.ensure_watermark_texture(&ctx);
         self.drain_stats_results();
         self.drain_preview_scan_results();
+        self.drain_timeline_results();
         self.drain_preview_results(&ctx);
         self.update_preview(&ctx);
         self.drain_thumbnails(&ctx);

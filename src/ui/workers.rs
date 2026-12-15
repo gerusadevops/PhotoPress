@@ -11,8 +11,10 @@ use crate::app::estimate::estimate_output_size;
 use crate::app::preview::{self, PreviewSource};
 use crate::app::scan::FolderStats;
 use crate::domain::options::{ExifMode, Options};
+use crate::domain::timeline::PhotoTime;
 use crate::imaging::thumbs;
 use crate::infra::favorites::Favorites;
+use crate::infra::timestamps;
 use crate::ui::state::{PreviewScanKey, THUMB_EDGE};
 
 /// Generic background worker: requests are handled on a dedicated thread (or a
@@ -297,6 +299,28 @@ pub fn spawn_folder_scan_worker(ctx: egui::Context) -> FolderScanWorker {
             generation: request.generation,
             scan_key: request.scan_key,
             result,
+        }
+    })
+}
+
+pub struct TimelineRequest {
+    pub generation: u64,
+    pub paths: Vec<PathBuf>,
+}
+
+pub struct TimelineResult {
+    pub generation: u64,
+    pub times: Vec<Option<PhotoTime>>,
+}
+
+pub type TimelineWorker = Worker<TimelineRequest, TimelineResult>;
+
+pub fn spawn_timeline_worker(ctx: egui::Context) -> TimelineWorker {
+    Worker::spawn(ctx, 1, true, |request: TimelineRequest| {
+        let times = timestamps::photo_times(&request.paths);
+        TimelineResult {
+            generation: request.generation,
+            times,
         }
     })
 }

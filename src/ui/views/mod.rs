@@ -6,4 +6,5 @@ mod preview;
 mod processes;
 mod report;
 mod source;
+mod timeline_ruler;
 mod watermark;
