@@ -68,6 +68,7 @@ impl PhotoPressApp {
                 self.thumbnail_worker.cancel();
                 self.thumbnails.generation = self.thumbnails.generation.wrapping_add(1);
                 self.thumbnails.timeline_cache = None;
+                self.thumbnails.stack_animations = Default::default();
                 self.timeline_generation = self.timeline_generation.wrapping_add(1);
                 self.preview_generation = self.preview_generation.wrapping_add(1);
                 self.preview_scan_generation = self.preview_scan_generation.wrapping_add(1);
@@ -195,6 +196,7 @@ impl PhotoPressApp {
             };
             self.preview_list = Some(preview_list);
             self.thumbnails.timeline_cache = None;
+            self.thumbnails.stack_animations = Default::default();
             if let Some(paths) = timeline_paths {
                 self.timeline_generation = self.timeline_generation.wrapping_add(1);
                 self.timeline_worker.send(TimelineRequest {
@@ -216,6 +218,7 @@ impl PhotoPressApp {
             list.times = Some(Arc::new(result.times));
             self.thumbnails.timeline_revision = self.thumbnails.timeline_revision.wrapping_add(1);
             self.thumbnails.timeline_cache = None;
+            self.thumbnails.stack_animations = Default::default();
         }
     }
 
@@ -440,6 +443,7 @@ impl PhotoPressApp {
                     current,
                     THUMB_STRIDE,
                     THUMB_DISPLAY,
+                    &mut self.thumbnails.stack_animations,
                     true,
                 );
 
@@ -772,6 +776,7 @@ impl PhotoPressApp {
             }
         }
         self.thumbnails.timeline_cache = None;
+        self.thumbnails.stack_animations = Default::default();
         self.favorites.save();
         if marked {
             self.set_filter_favorites(true);

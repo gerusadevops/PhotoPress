@@ -90,6 +90,32 @@ pub struct PreviewScanKey {
     pub subfolder: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackColumnState {
+    pub display_pos: usize,
+    /// Horizontal left offset relative to the stack's anchoring viewport edge.
+    pub x_rel: f32,
+    pub width: f32,
+    pub alpha: f32,
+    pub show_day: bool,
+    pub show_folder: bool,
+}
+
+#[derive(Default)]
+pub struct SideStackAnimation {
+    pub initialized: bool,
+    pub animating: bool,
+    pub started_at: f64,
+    pub from: Vec<StackColumnState>,
+    pub target: Vec<StackColumnState>,
+}
+
+#[derive(Default)]
+pub struct TimelineStackAnimations {
+    pub left: SideStackAnimation,
+    pub right: SideStackAnimation,
+}
+
 pub struct WatermarkEntry {
     pub path: PathBuf,
     pub name: String,
@@ -149,6 +175,7 @@ pub struct Thumbnails {
     /// Incremented whenever a new timeline (capture times) becomes available.
     pub timeline_revision: u64,
     pub timeline_cache: Option<TimelineCache>,
+    pub stack_animations: TimelineStackAnimations,
 }
 
 impl Thumbnails {
@@ -164,6 +191,7 @@ impl Thumbnails {
             immediate_load: false,
             timeline_revision: 0,
             timeline_cache: None,
+            stack_animations: TimelineStackAnimations::default(),
         }
     }
 }

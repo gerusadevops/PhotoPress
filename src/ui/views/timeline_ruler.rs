@@ -1,6 +1,8 @@
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Rect, Stroke};
 
-use crate::ui::state::{TimelineMarker, TimelineSnapshot};
+use crate::ui::state::{
+    SideStackAnimation, StackColumnState, TimelineMarker, TimelineSnapshot, TimelineStackAnimations,
+};
 use crate::ui::theme::{
     COLOR_ACCENT, COLOR_BORDER, COLOR_LABEL, COLOR_MUTED, COLOR_SECTION, COLOR_SURFACE_DARK,
     ICON_FOLDER,
@@ -23,6 +25,9 @@ const LABEL_FONT_SIZE: f32 = 10.0;
 const FOLDER_FONT_SIZE: f32 = 9.5;
 const FOLDER_ICON_SIZE: f32 = 9.0;
 const DAY_LINE_ALPHA: u8 = 90;
+const STACK_ANIMATION_SECONDS: f64 = 0.22;
+const STACK_ENTER_OFFSET: f32 = 18.0;
+const STACK_EXIT_OFFSET: f32 = 24.0;
 
 struct ChipLayout<'a> {
     marker: &'a TimelineMarker,
@@ -30,13 +35,13 @@ struct ChipLayout<'a> {
     rect: Rect,
 }
 
-struct DeckColumn<'a> {
+struct DrawnColumn<'a> {
     marker: &'a TimelineMarker,
+    state: StackColumnState,
     time_label: String,
-    show_day: bool,
-    show_folder: bool,
     rect: Rect,
     chip_rect: Rect,
+    interactive: bool,
 }
 
 struct StackCandidate<'a> {
@@ -57,9 +62,11 @@ pub(super) fn paint_timeline_ruler(
     current: usize,
     stride: f32,
     thumb_display: f32,
+    animations: &mut TimelineStackAnimations,
     tooltips: bool,
 ) -> Option<usize> {
     let painter = ui.painter().clone();
+    let now = ui.input(|input| input.time);
     let ruler_top = origin.y;
     let ruler_bottom = origin.y + RULER_HEIGHT;
     let view_left = origin.x + viewport.min.x;
@@ -355,10 +362,13 @@ pub(super) fn paint_timeline_ruler(
         view_rect,
         &left_stack,
         DeckSide::Left,
+        &timeline.markers,
         &timeline.eligible_originals,
         current,
         &day_positions,
         &folder_positions,
+        &mut animations.left,
+        now,
         tooltips,
     ) {
         clicked = Some(index);
@@ -372,10 +382,13 @@ pub(super) fn paint_timeline_ruler(
         view_rect,
         &right_stack,
         DeckSide::Right,
+        &timeline.markers,
         &timeline.eligible_originals,
         current,
         &day_positions,
         &folder_positions,
+        &mut animations.right,
+        now,
         tooltips,
     ) {
         clicked = Some(index);
@@ -399,15 +412,15 @@ fn paint_deck(
     view_rect: Rect,
     markers: &[&TimelineMarker],
     side: DeckSide,
+    all_markers: &[TimelineMarker],
     eligible_originals: &[usize],
     current: usize,
     day_positions: &[usize],
     folder_positions: &[usize],
+    animation: &mut SideStackAnimation,
+    now: f64,
     tooltips: bool,
 ) -> Option<usize> {
-    if markers.is_empty() {
-        return None;
-    }
     let deck_font = label_font();
     let column_width = |marker: &TimelineMarker| {
         stacked_column_width(
@@ -421,58 +434,106 @@ fn paint_deck(
         .iter()
         .map(|marker| column_width(marker))
         .sum::<f32>()
-        + STACK_GAP * (markers.len() - 1) as f32;
-    let start_left = match side {
-        DeckSide::Left => view_left + DECK_MARGIN,
-        DeckSide::Right => view_right - DECK_MARGIN - total_width,
+        + STACK_GAP * markers.len().saturating_sub(1) as f32;
+    let mut cursor_rel = match side {
+        DeckSide::Left => DECK_MARGIN,
+        DeckSide::Right => -DECK_MARGIN - total_width,
     };
-    let mut cursor = start_left;
-    let mut columns = Vec::with_capacity(markers.len());
+    let mut target_states = Vec::with_capacity(markers.len());
     for marker in deck_visual_markers(markers, side) {
         let width = column_width(marker);
-        let rect = Rect::from_min_size(
-            Pos2::new(cursor, ruler_top),
-            egui::vec2(width, RULER_HEIGHT),
-        );
-        let chip_rect = Rect::from_min_size(
-            Pos2::new(cursor, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
-            egui::vec2(width, CHIP_HEIGHT),
-        );
-        columns.push(DeckColumn {
-            marker,
-            time_label: stacked_time_label(marker),
+        target_states.push(StackColumnState {
+            display_pos: marker.display_pos,
+            x_rel: cursor_rel,
+            width,
+            alpha: 1.0,
             show_day: day_positions.contains(&marker.display_pos),
             show_folder: folder_positions.contains(&marker.display_pos),
+        });
+        cursor_rel += width + STACK_GAP;
+    }
+    let interactive_positions: Vec<usize> = target_states
+        .iter()
+        .map(|state| state.display_pos)
+        .collect();
+    let (visual_states, animating) = animate_stack_columns(animation, target_states, side, now);
+    if animating {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    let anchor_x = match side {
+        DeckSide::Left => view_left,
+        DeckSide::Right => view_right,
+    };
+    let mut columns = Vec::with_capacity(visual_states.len());
+    for state in visual_states {
+        if state.alpha <= 0.005 {
+            continue;
+        }
+        let Some(marker) = marker_by_position(all_markers, state.display_pos) else {
+            continue;
+        };
+        let screen_left = anchor_x + state.x_rel;
+        let rect = Rect::from_min_size(
+            Pos2::new(screen_left, ruler_top),
+            egui::vec2(state.width, RULER_HEIGHT),
+        );
+        let chip_rect = Rect::from_min_size(
+            Pos2::new(screen_left, ruler_top + RULER_HEIGHT - CHIP_HEIGHT),
+            egui::vec2(state.width, CHIP_HEIGHT),
+        );
+        columns.push(DrawnColumn {
+            marker,
+            time_label: stacked_time_label(marker),
+            interactive: interactive_positions.contains(&marker.display_pos),
+            state,
             rect,
             chip_rect,
         });
-        cursor += width + STACK_GAP;
     }
-    let deck_rect = columns
+    if columns.is_empty() {
+        return None;
+    }
+    let interactive_columns: Vec<usize> = columns
         .iter()
-        .fold(columns[0].rect, |acc, column| acc.union(column.rect))
-        .intersect(view_rect);
+        .enumerate()
+        .filter(|(_, column)| column.interactive)
+        .map(|(index, _)| index)
+        .collect();
     let side_key = match side {
         DeckSide::Left => "ruler-deck-left",
         DeckSide::Right => "ruler-deck-right",
     };
-    let response = ui.interact(
-        deck_rect,
-        ui.scope_id()
-            .with((side_key, columns[0].marker.original_index)),
-        egui::Sense::click(),
-    );
-    let hovered_index = response.hover_pos().and_then(|pointer| {
-        columns
+    let mut response = None;
+    let mut hovered_index = None;
+    if let Some(&first) = interactive_columns.first() {
+        let deck_rect = interactive_columns
             .iter()
-            .position(|column| column.rect.contains(pointer))
-    });
-    if hovered_index.is_some() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            .fold(columns[first].rect, |acc, &index| {
+                acc.union(columns[index].rect)
+            })
+            .intersect(view_rect);
+        let resp = ui.interact(
+            deck_rect,
+            ui.scope_id()
+                .with((side_key, columns[first].marker.original_index)),
+            egui::Sense::click(),
+        );
+        hovered_index = resp.hover_pos().and_then(|pointer| {
+            interactive_columns
+                .iter()
+                .copied()
+                .find(|&index| columns[index].rect.contains(pointer))
+        });
+        if hovered_index.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        response = Some(resp);
     }
     for column in &columns {
         let marker = column.marker;
-        if let Some(day) = stacked_day_label(marker, column.show_day) {
+        let alpha = column.state.alpha.clamp(0.0, 1.0);
+        if let Some(day) = stacked_day_label(marker, column.state.show_day) {
             painter.line_segment(
                 [
                     Pos2::new(column.rect.left(), ruler_top),
@@ -480,7 +541,10 @@ fn paint_deck(
                 ],
                 Stroke::new(
                     1.0,
-                    Color32::from_rgba_unmultiplied(240, 170, 60, DAY_LINE_ALPHA),
+                    fade(
+                        Color32::from_rgba_unmultiplied(240, 170, 60, DAY_LINE_ALPHA),
+                        alpha,
+                    ),
                 ),
             );
             painter.text(
@@ -488,14 +552,14 @@ fn paint_deck(
                 Align2::LEFT_CENTER,
                 day,
                 label_font(),
-                COLOR_SECTION,
+                fade(COLOR_SECTION, alpha),
             );
         }
-        if let Some(folder) = stacked_folder_label(marker, column.show_folder) {
-            let day_width = stacked_day_label(marker, column.show_day)
+        if let Some(folder) = stacked_folder_label(marker, column.state.show_folder) {
+            let day_width = stacked_day_label(marker, column.state.show_day)
                 .map(|day| {
                     painter
-                        .layout_no_wrap(day, label_font(), COLOR_SECTION)
+                        .layout_no_wrap(day, label_font(), fade(COLOR_SECTION, alpha))
                         .size()
                         .x
                 })
@@ -505,10 +569,13 @@ fn paint_deck(
             } else {
                 column.rect.left() + 2.0
             };
-            let icon_galley =
-                painter.layout_no_wrap(ICON_FOLDER.to_string(), folder_icon_font(), COLOR_MUTED);
+            let icon_galley = painter.layout_no_wrap(
+                ICON_FOLDER.to_string(),
+                folder_icon_font(),
+                fade(COLOR_MUTED, alpha),
+            );
             let name_galley =
-                painter.layout_no_wrap(folder.to_string(), folder_font(), COLOR_LABEL);
+                painter.layout_no_wrap(folder.to_string(), folder_font(), fade(COLOR_LABEL, alpha));
             let icon_width = icon_galley.size().x;
             let icon_height = icon_galley.size().y;
             let name_height = name_galley.size().y;
@@ -520,18 +587,18 @@ fn paint_deck(
             painter.rect_filled(
                 pill,
                 egui::CornerRadius::ZERO,
-                Color32::from_rgb(42, 46, 51),
+                fade(Color32::from_rgb(42, 46, 51), alpha),
             );
             let center_y = pill.center().y;
             painter.galley(
                 Pos2::new(x, center_y - icon_height * 0.5),
                 icon_galley,
-                COLOR_MUTED,
+                fade(COLOR_MUTED, alpha),
             );
             painter.galley(
                 Pos2::new(x + icon_width + 3.0, center_y - name_height * 0.5),
                 name_galley,
-                COLOR_LABEL,
+                fade(COLOR_LABEL, alpha),
             );
         }
         let is_current = burst_is_current(marker, eligible_originals, current);
@@ -545,11 +612,15 @@ fn paint_deck(
         } else {
             (COLOR_BORDER, 1.0)
         };
-        painter.rect_filled(column.chip_rect, egui::CornerRadius::ZERO, fill);
+        painter.rect_filled(
+            column.chip_rect,
+            egui::CornerRadius::ZERO,
+            fade(fill, alpha),
+        );
         painter.rect_stroke(
             column.chip_rect,
             egui::CornerRadius::ZERO,
-            Stroke::new(stroke_width, stroke_color),
+            Stroke::new(stroke_width, fade(stroke_color, alpha)),
             egui::StrokeKind::Inside,
         );
         let text_color = if is_current {
@@ -562,26 +633,157 @@ fn paint_deck(
             Align2::CENTER_CENTER,
             &column.time_label,
             deck_font.clone(),
-            text_color,
+            fade(text_color, alpha),
         );
     }
-    let response = if tooltips && let Some(index) = hovered_index {
-        let marker = columns[index].marker;
-        response.on_hover_ui(|ui| {
-            ui.label(marker_tooltip(marker));
-        })
-    } else {
-        response
-    };
-    if response.clicked()
-        && let Some(pointer) = response.interact_pointer_pos()
-        && let Some(target) = columns
-            .iter()
-            .position(|column| column.rect.contains(pointer))
-    {
-        return Some(columns[target].marker.original_index);
+    if let Some(resp) = response {
+        let resp = if tooltips && let Some(index) = hovered_index {
+            let marker = columns[index].marker;
+            resp.on_hover_ui(|ui| {
+                ui.label(marker_tooltip(marker));
+            })
+        } else {
+            resp
+        };
+        if resp.clicked()
+            && let Some(pointer) = resp.interact_pointer_pos()
+            && let Some(index) = interactive_columns
+                .iter()
+                .copied()
+                .find(|&index| columns[index].rect.contains(pointer))
+        {
+            return Some(columns[index].marker.original_index);
+        }
     }
     None
+}
+
+fn animate_stack_columns(
+    animation: &mut SideStackAnimation,
+    target: Vec<StackColumnState>,
+    side: DeckSide,
+    now: f64,
+) -> (Vec<StackColumnState>, bool) {
+    if !animation.initialized {
+        animation.initialized = true;
+        animation.animating = false;
+        animation.from.clear();
+        animation.target = target.clone();
+        return (target, false);
+    }
+    if animation.target != target {
+        let should_animate =
+            animation.target.len() == MAX_STACKED_MOMENTS && target.len() == MAX_STACKED_MOMENTS;
+        if should_animate {
+            animation.from = visual_columns(animation, side, now);
+            animation.target = target;
+            animation.started_at = now;
+            animation.animating = true;
+        } else {
+            animation.animating = false;
+            animation.from.clear();
+            animation.target = target.clone();
+            return (target, false);
+        }
+    } else if animation.animating && now - animation.started_at >= STACK_ANIMATION_SECONDS {
+        animation.animating = false;
+        animation.from.clear();
+    }
+    if !animation.animating {
+        return (animation.target.clone(), false);
+    }
+    let elapsed = (now - animation.started_at).max(0.0);
+    if elapsed >= STACK_ANIMATION_SECONDS {
+        animation.animating = false;
+        animation.from.clear();
+        return (animation.target.clone(), false);
+    }
+    (visual_columns(animation, side, now), true)
+}
+
+fn visual_columns(
+    animation: &SideStackAnimation,
+    side: DeckSide,
+    now: f64,
+) -> Vec<StackColumnState> {
+    if !animation.animating {
+        return animation.target.clone();
+    }
+    let elapsed = (now - animation.started_at).max(0.0);
+    let progress = (elapsed / STACK_ANIMATION_SECONDS).clamp(0.0, 1.0) as f32;
+    let eased = 1.0 - (1.0 - progress).powi(3);
+    let inward = match side {
+        DeckSide::Left => 1.0,
+        DeckSide::Right => -1.0,
+    };
+    let outward = -inward;
+    let mut visual = Vec::new();
+    for from in &animation.from {
+        if animation
+            .target
+            .iter()
+            .all(|target| target.display_pos != from.display_pos)
+        {
+            visual.push(StackColumnState {
+                display_pos: from.display_pos,
+                x_rel: from.x_rel + outward * STACK_EXIT_OFFSET * eased,
+                width: from.width,
+                alpha: from.alpha * (1.0 - eased),
+                show_day: from.show_day,
+                show_folder: from.show_folder,
+            });
+        }
+    }
+    for target in &animation.target {
+        if let Some(from) = animation
+            .from
+            .iter()
+            .find(|from| from.display_pos == target.display_pos)
+        {
+            visual.push(StackColumnState {
+                display_pos: target.display_pos,
+                x_rel: lerp(from.x_rel, target.x_rel, eased),
+                width: lerp(from.width, target.width, eased),
+                alpha: lerp(from.alpha, 1.0, eased),
+                show_day: target.show_day,
+                show_folder: target.show_folder,
+            });
+        } else {
+            let start_x = target.x_rel + inward * STACK_ENTER_OFFSET;
+            visual.push(StackColumnState {
+                display_pos: target.display_pos,
+                x_rel: lerp(start_x, target.x_rel, eased),
+                width: target.width,
+                alpha: eased,
+                show_day: target.show_day,
+                show_folder: target.show_folder,
+            });
+        }
+    }
+    visual
+}
+
+fn lerp(from: f32, to: f32, progress: f32) -> f32 {
+    from + (to - from) * progress
+}
+
+fn fade(color: Color32, alpha: f32) -> Color32 {
+    if alpha >= 0.999 {
+        return color;
+    }
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (f32::from(color.a()) * alpha.clamp(0.0, 1.0)).round() as u8,
+    )
+}
+
+fn marker_by_position(markers: &[TimelineMarker], display_pos: usize) -> Option<&TimelineMarker> {
+    markers
+        .binary_search_by_key(&display_pos, |marker| marker.display_pos)
+        .ok()
+        .map(|index| &markers[index])
 }
 
 fn deck_visual_markers<'a>(
@@ -1018,6 +1220,68 @@ mod tests {
         third.folder = Some("day2".to_string());
         let (_, folders) = assign_top_labels(&[&third, &second, &first]);
         assert_eq!(folders, vec![10, 30]);
+    }
+
+    fn column_state(display_pos: usize, x_rel: f32) -> StackColumnState {
+        StackColumnState {
+            display_pos,
+            x_rel,
+            width: 40.0,
+            alpha: 1.0,
+            show_day: false,
+            show_folder: false,
+        }
+    }
+
+    #[test]
+    fn replacement_animates_only_once_the_stack_is_full() {
+        let mut animation = SideStackAnimation::default();
+        let growing = [
+            vec![column_state(0, 2.0)],
+            vec![column_state(0, 2.0), column_state(1, 46.0)],
+            vec![
+                column_state(0, 2.0),
+                column_state(1, 46.0),
+                column_state(2, 90.0),
+            ],
+        ];
+        for (index, target) in growing.iter().enumerate() {
+            let (visual, animating) = animate_stack_columns(
+                &mut animation,
+                target.clone(),
+                DeckSide::Left,
+                1.0 + index as f64,
+            );
+            assert!(!animating);
+            assert_eq!(&visual, target);
+        }
+
+        let second = vec![
+            column_state(1, 2.0),
+            column_state(2, 46.0),
+            column_state(3, 90.0),
+        ];
+        let (visual, animating) =
+            animate_stack_columns(&mut animation, second.clone(), DeckSide::Left, 4.0);
+        assert!(animating);
+        assert_eq!(visual.len(), 4);
+        let ghost = visual.iter().find(|c| c.display_pos == 0).unwrap();
+        assert_eq!(ghost.x_rel, 2.0);
+        assert_eq!(ghost.alpha, 1.0);
+        let shifted = visual.iter().find(|c| c.display_pos == 1).unwrap();
+        assert_eq!(shifted.x_rel, 46.0);
+        let entering = visual.iter().find(|c| c.display_pos == 3).unwrap();
+        assert_eq!(entering.x_rel, 90.0 + STACK_ENTER_OFFSET);
+        assert_eq!(entering.alpha, 0.0);
+
+        let (finished, animating) = animate_stack_columns(
+            &mut animation,
+            second.clone(),
+            DeckSide::Left,
+            4.0 + STACK_ANIMATION_SECONDS + 0.01,
+        );
+        assert!(!animating);
+        assert_eq!(finished, second);
     }
 
     #[test]
