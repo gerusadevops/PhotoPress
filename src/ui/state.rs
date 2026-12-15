@@ -92,6 +92,8 @@ pub struct Thumbnails {
     pub list_key: Option<PreviewScanKey>,
     pub states: Vec<ThumbState>,
     pub last_centered: Option<usize>,
+    /// Whether the strip was last rendered showing only favorites.
+    pub last_favorites_only: Option<bool>,
     /// Horizontal scroll offset observed on the previous frame.
     pub last_scroll_offset: Option<f32>,
     /// When the thumbnail strip last moved.
@@ -107,6 +109,7 @@ impl Thumbnails {
             list_key: None,
             states: Vec::new(),
             last_centered: None,
+            last_favorites_only: None,
             last_scroll_offset: None,
             last_scroll_at: None,
             immediate_load: false,

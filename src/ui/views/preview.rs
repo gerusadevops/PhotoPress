@@ -23,9 +23,13 @@ const PREVIEW_MAX_ZOOM: f32 = 4.0;
 
 impl PhotoPressApp {
     pub(crate) fn update_preview(&mut self, ctx: &egui::Context) {
-        let key_step = arrow_navigation_delta(ctx);
+        let (key_step, favorite_only) = arrow_navigation_delta(ctx);
         if key_step != 0 {
-            self.step_preview(ctx, key_step);
+            if favorite_only {
+                self.step_favorite(ctx, key_step);
+            } else {
+                self.step_preview(ctx, key_step);
+            }
         }
         if favorite_toggle_pressed(ctx) {
             self.toggle_current_favorite();
@@ -108,6 +112,7 @@ impl PhotoPressApp {
             self.thumbnails.list_key = Some(list.scan_key.clone());
             self.thumbnails.states = (0..list.jobs.len()).map(|_| ThumbState::Pending).collect();
             self.thumbnails.last_centered = None;
+            self.thumbnails.last_favorites_only = None;
             self.thumbnails.last_scroll_offset = None;
             self.thumbnails.last_scroll_at = None;
             self.thumbnails.immediate_load = true;
@@ -317,14 +322,8 @@ impl PhotoPressApp {
         ctx.request_repaint();
     }
 
-    fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
-        let ctx = ui.ctx().clone();
-        let mut clicked = None;
-        let mut favorite_toggled = None;
-        let mut visible_items: Vec<(usize, f32)> = Vec::new();
-        let generation = self.thumbnails.generation;
-        let filter_favorites = self.options.filter.filter_favorites_enabled;
-        let favorite_flags: Vec<bool> = self.preview_list.as_ref().map_or_else(Vec::new, |list| {
+    fn favorite_flags(&self, len: usize) -> Vec<bool> {
+        self.preview_list.as_ref().map_or_else(Vec::new, |list| {
             (0..len)
                 .map(|index| {
                     list.jobs.get(index).is_some_and(|path| {
@@ -332,7 +331,25 @@ impl PhotoPressApp {
                     })
                 })
                 .collect()
-        });
+        })
+    }
+
+    fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
+        let ctx = ui.ctx().clone();
+        let mut clicked = None;
+        let mut favorite_toggled = None;
+        let mut visible_items: Vec<(usize, f32)> = Vec::new();
+        let generation = self.thumbnails.generation;
+        let filter_favorites = self.options.filter.filter_favorites_enabled;
+        let favorites_only = ui.input(|input| input.modifiers.command);
+        if self.thumbnails.last_favorites_only != Some(favorites_only) {
+            self.thumbnails.last_favorites_only = Some(favorites_only);
+            self.thumbnails.last_centered = None;
+            self.thumbnails.last_scroll_offset = None;
+        }
+        let favorite_flags = self.favorite_flags(len);
+        let shown_indices =
+            visible_thumbnail_indices(len, &favorite_flags, current, favorites_only);
 
         let output = egui::ScrollArea::horizontal()
             .id_salt(("thumbnail-strip", generation))
@@ -342,7 +359,7 @@ impl PhotoPressApp {
                 ui.spacing_mut().item_spacing.x = THUMB_GAP;
                 ui.horizontal(|ui| {
                     let mut current_rect = None;
-                    for index in 0..len {
+                    for index in shown_indices.iter().copied() {
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
                             egui::Sense::click(),
@@ -547,6 +564,38 @@ impl PhotoPressApp {
         ctx.request_repaint();
     }
 
+    pub(crate) fn step_favorite(&mut self, ctx: &egui::Context, delta: isize) {
+        let Some(list) = self.preview_list.as_ref() else {
+            return;
+        };
+        let len = list.jobs.len();
+        if len == 0 || delta == 0 {
+            return;
+        }
+        let favorites: Vec<bool> = list
+            .jobs
+            .iter()
+            .map(|path| self.favorites.is_favorite(&list.scan_key.source, path))
+            .collect();
+        let mut target = list.index.min(len - 1);
+        for _ in 0..delta.unsigned_abs() {
+            let Some(next) = next_favorite_index(&favorites, target, delta) else {
+                return;
+            };
+            target = next;
+        }
+        let Some(list) = self.preview_list.as_mut() else {
+            return;
+        };
+        if list.index == target {
+            return;
+        }
+        list.index = target;
+        list.load_failed = false;
+        list.error = None;
+        ctx.request_repaint();
+    }
+
     pub(crate) fn toggle_current_favorite(&mut self) {
         let Some(index) = self.preview_list.as_ref().map(|list| list.index) else {
             return;
@@ -587,13 +636,36 @@ impl PhotoPressApp {
                     .filter(|(_, len)| *len > 0);
 
                 if let Some((index, len)) = nav {
+                    let favorites_only = ui.input(|input| input.modifiers.command);
+                    let counter = if favorites_only {
+                        favorite_counter(index, &self.favorite_flags(len))
+                    } else {
+                        format!("{} / {}", index + 1, len)
+                    };
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("→").on_hover_text("Next photo").clicked() {
+                            let favorite_modifier = if cfg!(target_os = "macos") {
+                                "⌘"
+                            } else {
+                                "Ctrl"
+                            };
+                            if ui
+                                .button("→")
+                                .on_hover_text(format!(
+                                    "Next photo ({favorite_modifier}+→ next favorite)"
+                                ))
+                                .clicked()
+                            {
                                 self.step_preview(ui.ctx(), 1);
                             }
-                            ui.label(format!("{} / {}", index + 1, len));
-                            if ui.button("←").on_hover_text("Previous photo").clicked() {
+                            ui.label(counter);
+                            if ui
+                                .button("←")
+                                .on_hover_text(format!(
+                                    "Previous photo ({favorite_modifier}+← previous favorite)"
+                                ))
+                                .clicked()
+                            {
                                 self.step_preview(ui.ctx(), -1);
                             }
                             let strip_width = ui.available_width();
@@ -615,14 +687,6 @@ impl PhotoPressApp {
                 let max_width = ui.available_width();
                 let max_height = (ui.available_height() - PREVIEW_FOOTER_HEIGHT).max(80.0);
                 let mut footer: Option<String> = None;
-                let filter_favorites = self.options.filter.filter_favorites_enabled;
-                let current_is_favorite = self.preview_list.as_ref().is_some_and(|list| {
-                    list.jobs
-                        .get(list.index)
-                        .is_some_and(|path| self.favorites.is_favorite(&list.scan_key.source, path))
-                });
-                let dim_current = filter_favorites && !current_is_favorite;
-
                 if self.current_preview().is_some() {
                     let (viewport_rect, response) = ui.allocate_exact_size(
                         egui::vec2(max_width, max_height),
@@ -687,13 +751,6 @@ impl PhotoPressApp {
                                 ),
                                 Color32::WHITE,
                             );
-                            if dim_current {
-                                ui.painter().with_clip_rect(viewport_rect).rect_filled(
-                                    image_rect,
-                                    egui::CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-                                );
-                            }
 
                             if pointer_in_view.is_some() && preview.zoom > PREVIEW_MIN_ZOOM {
                                 ui.ctx().set_cursor_icon(if response.dragged() {
@@ -704,14 +761,9 @@ impl PhotoPressApp {
                             }
 
                             footer = Some(format!(
-                                "{} — preview scaled down — zoom {:.0}%{}",
+                                "{} — preview scaled down — zoom {:.0}%",
                                 preview.path.display(),
                                 preview.zoom * 100.0,
-                                if dim_current {
-                                    " — not a favorite (excluded)"
-                                } else {
-                                    ""
-                                }
                             ));
                         }
                     }
@@ -745,13 +797,6 @@ impl PhotoPressApp {
                                 ),
                                 Color32::WHITE,
                             );
-                            if dim_current {
-                                ui.painter().with_clip_rect(viewport_rect).rect_filled(
-                                    image_rect,
-                                    egui::CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-                                );
-                            }
                             shown_thumbnail = true;
                         }
                         if !shown_thumbnail {
@@ -900,8 +945,8 @@ mod tests {
 
     use super::{
         ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, clamp_preview_pan,
-        favorite_toggle_pressed, order_center_out, scroll_preview_pan, space_reset_pressed,
-        zoom_preview_around,
+        favorite_counter, favorite_toggle_pressed, next_favorite_index, order_center_out,
+        scroll_preview_pan, space_reset_pressed, visible_thumbnail_indices, zoom_preview_around,
     };
 
     fn approx(a: f32, b: f32) -> bool {
@@ -958,35 +1003,125 @@ mod tests {
         assert_eq!(order, vec![2, 3, 1, 4, 0]);
     }
 
-    fn arrow_input(key: egui::Key) -> egui::RawInput {
+    fn key_input(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
         egui::RawInput {
             events: vec![egui::Event::Key {
                 key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: egui::Modifiers::NONE,
+                modifiers,
             }],
             ..Default::default()
         }
+    }
+
+    fn arrow_input(key: egui::Key) -> egui::RawInput {
+        key_input(key, egui::Modifiers::NONE)
     }
 
     #[test]
     fn arrow_keys_navigate_preview() {
         let ctx = egui::Context::default();
         let mut delta = 0;
+        let mut favorite_only = false;
         let mut output = ctx.run_pass(arrow_input(egui::Key::ArrowRight), |ctx| {
-            delta = arrow_navigation_delta(ctx);
+            (delta, favorite_only) = arrow_navigation_delta(ctx);
         });
         output.textures_delta.clear();
         assert_eq!(delta, 1);
+        assert!(!favorite_only);
 
         let mut delta = 0;
+        let mut favorite_only = false;
         let mut output = ctx.run_pass(arrow_input(egui::Key::ArrowLeft), |ctx| {
-            delta = arrow_navigation_delta(ctx);
+            (delta, favorite_only) = arrow_navigation_delta(ctx);
         });
         output.textures_delta.clear();
         assert_eq!(delta, -1);
+        assert!(!favorite_only);
+    }
+
+    #[test]
+    fn command_arrow_keys_navigate_favorites_only() {
+        let ctx = egui::Context::default();
+        let mut delta = 0;
+        let mut favorite_only = false;
+        let mut output = ctx.run_pass(
+            key_input(egui::Key::ArrowRight, egui::Modifiers::COMMAND),
+            |ctx| {
+                (delta, favorite_only) = arrow_navigation_delta(ctx);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(delta, 1);
+        assert!(favorite_only);
+
+        let mut delta = 0;
+        let mut favorite_only = false;
+        let mut output = ctx.run_pass(
+            key_input(egui::Key::ArrowLeft, egui::Modifiers::COMMAND),
+            |ctx| {
+                (delta, favorite_only) = arrow_navigation_delta(ctx);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(delta, -1);
+        assert!(favorite_only);
+
+        let mut delta = 0;
+        let mut favorite_only = true;
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            (delta, favorite_only) = arrow_navigation_delta(ctx);
+        });
+        output.textures_delta.clear();
+        assert_eq!(delta, 0);
+        assert!(!favorite_only);
+    }
+
+    #[test]
+    fn visible_thumbnails_collapse_to_favorites_while_modifier_is_held() {
+        let favorites = [false, true, false, true, false];
+        assert_eq!(
+            visible_thumbnail_indices(5, &favorites, 2, false),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            visible_thumbnail_indices(5, &favorites, 2, true),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            visible_thumbnail_indices(5, &favorites, 1, true),
+            vec![1, 3]
+        );
+        assert_eq!(visible_thumbnail_indices(5, &[false; 5], 2, true), vec![2]);
+    }
+
+    #[test]
+    fn favorite_counter_reports_rank_among_favorites() {
+        let favorites = [false, true, false, true, false];
+        assert_eq!(favorite_counter(1, &favorites), "1 / 2");
+        assert_eq!(favorite_counter(3, &favorites), "2 / 2");
+        assert_eq!(favorite_counter(2, &favorites), "0 / 2");
+        assert_eq!(favorite_counter(0, &[false; 4]), "0 / 0");
+    }
+
+    #[test]
+    fn next_favorite_index_skips_non_favorites_and_wraps() {
+        let favorites = [false, true, false, true, false];
+        assert_eq!(next_favorite_index(&favorites, 0, 1), Some(1));
+        assert_eq!(next_favorite_index(&favorites, 1, 1), Some(3));
+        assert_eq!(next_favorite_index(&favorites, 3, 1), Some(1));
+        assert_eq!(next_favorite_index(&favorites, 0, -1), Some(3));
+        assert_eq!(next_favorite_index(&favorites, 1, -1), Some(3));
+
+        let current_is_favorite = [true, false, true];
+        assert_eq!(next_favorite_index(&current_is_favorite, 0, 1), Some(2));
+        assert_eq!(next_favorite_index(&current_is_favorite, 2, 1), Some(0));
+
+        assert_eq!(next_favorite_index(&[false, false], 0, 1), None);
+        assert_eq!(next_favorite_index(&[], 0, 1), None);
+        assert_eq!(next_favorite_index(&[true], 0, 1), Some(0));
     }
 
     #[test]
@@ -1049,10 +1184,10 @@ mod tests {
     }
 
     #[test]
-    fn m_key_requests_favorite_toggle() {
+    fn s_key_requests_favorite_toggle() {
         let ctx = egui::Context::default();
         let mut pressed = false;
-        let mut output = ctx.run_pass(arrow_input(egui::Key::M), |ctx| {
+        let mut output = ctx.run_pass(arrow_input(egui::Key::S), |ctx| {
             pressed = favorite_toggle_pressed(ctx);
         });
         output.textures_delta.clear();
@@ -1104,23 +1239,83 @@ fn space_reset_pressed(ctx: &egui::Context) -> bool {
     ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
 }
 
-/// True when `M` is pressed and no text field has focus.
+/// True when `S` is pressed and no text field has focus.
 fn favorite_toggle_pressed(ctx: &egui::Context) -> bool {
     if ctx.text_edit_focused() {
         return false;
     }
-    ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::M))
+    ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::S))
 }
 
 /// Converts left/right arrow key presses (including key repeat) into a preview
-/// step. Keys are left alone while a text field is focused.
-fn arrow_navigation_delta(ctx: &egui::Context) -> isize {
+/// step and whether it should only visit favorites. Platform command/control
+/// plus arrows jumps between favorites. Keys are left alone while a text field
+/// is focused.
+fn arrow_navigation_delta(ctx: &egui::Context) -> (isize, bool) {
     if ctx.text_edit_focused() {
-        return 0;
+        return (0, false);
     }
     ctx.input_mut(|input| {
+        let favorite_backward =
+            input.count_and_consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft);
+        let favorite_forward =
+            input.count_and_consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight);
+        if favorite_forward != 0 || favorite_backward != 0 {
+            return (favorite_forward as isize - favorite_backward as isize, true);
+        }
         let backward = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
         let forward = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
-        forward as isize - backward as isize
+        (forward as isize - backward as isize, false)
     })
+}
+
+/// Indices shown in the thumbnail strip. While `favorites_only` is active the
+/// current photo stays visible even when it is not marked as favorite.
+fn visible_thumbnail_indices(
+    len: usize,
+    favorites: &[bool],
+    current: usize,
+    favorites_only: bool,
+) -> Vec<usize> {
+    (0..len)
+        .filter(|&index| {
+            !favorites_only
+                || index == current
+                || favorites.get(index).copied().unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Counter shown in the header while the strip only lists favorites: the
+/// current photo's rank among favorites and the total number of favorites.
+fn favorite_counter(index: usize, favorites: &[bool]) -> String {
+    let total = favorites.iter().filter(|&&marked| marked).count();
+    if favorites.get(index).copied().unwrap_or(false) {
+        let rank = favorites
+            .iter()
+            .take(index + 1)
+            .filter(|&&marked| marked)
+            .count();
+        format!("{rank} / {total}")
+    } else {
+        format!("0 / {total}")
+    }
+}
+
+/// Index of the next favorite strictly in the direction of `delta`, wrapping
+/// around the list. Returns `None` when no photo is marked as favorite.
+fn next_favorite_index(favorites: &[bool], current: usize, delta: isize) -> Option<usize> {
+    let len = favorites.len();
+    if len == 0 || delta == 0 || !favorites.iter().any(|&marked| marked) {
+        return None;
+    }
+    let step = if delta > 0 { 1isize } else { -1 };
+    let current = current.min(len - 1) as isize;
+    for offset in 1..=len as isize {
+        let candidate = (current + step * offset).rem_euclid(len as isize) as usize;
+        if favorites[candidate] {
+            return Some(candidate);
+        }
+    }
+    None
 }
