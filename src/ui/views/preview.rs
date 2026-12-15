@@ -394,7 +394,23 @@ impl PhotoPressApp {
             self.thumbnails.immediate_load = false;
             let viewport_center_x = output.inner_rect.center().x;
             order_center_out(&mut visible_items, viewport_center_x);
-            self.request_thumbnails(&visible_items);
+            let visible_order: Vec<usize> = visible_items.iter().map(|(index, _)| *index).collect();
+            self.request_thumbnails(&visible_order);
+
+            // While idle and with the visible thumbnails done, fill the rest of
+            // the strip with the coarse 1-in-8 and then 1-in-4 patterns.
+            let visible_busy = visible_order.iter().any(|&index| {
+                matches!(
+                    self.thumbnails.states.get(index),
+                    Some(ThumbState::Pending | ThumbState::Loading)
+                )
+            });
+            if !visible_busy {
+                let prefetch = auto_prefetch_plan(len, |index| {
+                    thumb_progress(self.thumbnails.states.get(index))
+                });
+                self.request_thumbnails(&prefetch);
+            }
         } else if let Some(last) = self.thumbnails.last_scroll_at {
             let elapsed = last.elapsed();
             if elapsed < THUMB_IDLE_DELAY {
@@ -407,8 +423,8 @@ impl PhotoPressApp {
         }
     }
 
-    fn request_thumbnails(&mut self, ordered: &[(usize, f32)]) {
-        for &(index, _) in ordered {
+    fn request_thumbnails(&mut self, ordered: &[usize]) {
+        for &index in ordered {
             if !matches!(self.thumbnails.states.get(index), Some(ThumbState::Pending)) {
                 continue;
             }
@@ -565,11 +581,62 @@ fn order_center_out(visible: &mut [(usize, f32)], viewport_center_x: f32) {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThumbProgress {
+    Pending,
+    Loading,
+    Done,
+}
+
+fn thumb_progress(state: Option<&ThumbState>) -> ThumbProgress {
+    match state {
+        Some(ThumbState::Pending) => ThumbProgress::Pending,
+        Some(ThumbState::Loading) => ThumbProgress::Loading,
+        _ => ThumbProgress::Done,
+    }
+}
+
+/// Next background batch to load while the strip is idle: first one in every
+/// 8 photos, then the midpoints (one in every 4), and finally the last photo
+/// if it is not covered by the pattern. Each phase waits for the previous one
+/// to finish before dispatching.
+fn auto_prefetch_plan(len: usize, progress: impl Fn(usize) -> ThumbProgress) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let phases = [
+        (0..len).step_by(8).collect::<Vec<_>>(),
+        (4..len).step_by(8).collect::<Vec<_>>(),
+    ];
+    for phase in &phases {
+        if phase
+            .iter()
+            .any(|&index| progress(index) == ThumbProgress::Loading)
+        {
+            return Vec::new();
+        }
+        let pending: Vec<usize> = phase
+            .iter()
+            .copied()
+            .filter(|&index| progress(index) == ThumbProgress::Pending)
+            .collect();
+        if !pending.is_empty() {
+            return pending;
+        }
+    }
+    let last = len - 1;
+    if progress(last) == ThumbProgress::Pending {
+        vec![last]
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use eframe::egui;
 
-    use super::{arrow_navigation_delta, order_center_out};
+    use super::{ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, order_center_out};
 
     #[test]
     fn center_out_order_loads_center_items_first() {
@@ -608,6 +675,35 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(delta, -1);
+    }
+
+    #[test]
+    fn auto_prefetch_plan_loads_stride_8_then_4_then_last() {
+        let mut states = vec![ThumbProgress::Pending; 20];
+        states[..8].fill(ThumbProgress::Done);
+
+        // Phase 1: one in every 8 (0 is already loaded).
+        assert_eq!(auto_prefetch_plan(20, |i| states[i]), vec![8, 16]);
+        states[8] = ThumbProgress::Loading;
+        states[16] = ThumbProgress::Loading;
+        assert!(auto_prefetch_plan(20, |i| states[i]).is_empty());
+        states[8] = ThumbProgress::Done;
+        states[16] = ThumbProgress::Done;
+
+        // Phase 2: the midpoints, one in every 4.
+        assert_eq!(auto_prefetch_plan(20, |i| states[i]), vec![12]);
+        states[12] = ThumbProgress::Loading;
+        assert!(auto_prefetch_plan(20, |i| states[i]).is_empty());
+        states[12] = ThumbProgress::Done;
+
+        // Tail: the last photo is not aligned to the pattern.
+        assert_eq!(auto_prefetch_plan(20, |i| states[i]), vec![19]);
+        states[19] = ThumbProgress::Loading;
+        assert!(auto_prefetch_plan(20, |i| states[i]).is_empty());
+        states[19] = ThumbProgress::Done;
+
+        // Everything is loaded: wait for scroll.
+        assert!(auto_prefetch_plan(20, |i| states[i]).is_empty());
     }
 }
 
