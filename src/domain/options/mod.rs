@@ -7,7 +7,7 @@ use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
-pub use compression::CompressionOptions;
+pub use compression::{CompressionOptions, OutputFormat};
 pub use filter::FilterOptions;
 pub use output::{ExifMode, Naming, OutputOptions, validate_subfolder};
 pub use watermark::{Position, SizeMode, WatermarkOptions, WatermarkSize};
@@ -49,8 +49,8 @@ impl Options {
         self.compression.compression_enabled || self.watermark.watermark_enabled
     }
 
-    /// Compression defines the output quality; watermark-only output keeps
-    /// maximum quality.
+    /// Compression defines the output quality for lossy formats; watermark-only
+    /// output keeps maximum quality.
     pub fn effective_jpeg_quality(&self) -> u8 {
         if self.compression.compression_enabled {
             self.compression.jpeg_quality
@@ -131,6 +131,7 @@ mod tests {
         assert_eq!(opts.output.naming, Naming::Same);
         assert!(opts.output.recursive);
         assert_eq!(opts.compression.jpeg_quality, 92);
+        assert_eq!(opts.compression.format, OutputFormat::Jpeg);
         assert_eq!(opts.output.exif_mode, ExifMode::Preserve);
         assert!(opts.output.overwrite);
     }
@@ -211,6 +212,7 @@ mod tests {
         assert_eq!(opts.watermark.position, Position::Center);
         assert_eq!(opts.watermark.scale_px, 120);
         assert_eq!(opts.compression.max_side_px, 2048);
+        assert_eq!(opts.compression.format, OutputFormat::Jpeg);
         assert!(!opts.filter.filter_favorites_enabled);
     }
 
@@ -218,6 +220,7 @@ mod tests {
     fn options_serialize_with_flat_field_names() {
         let json = serde_json::to_value(Options::default()).unwrap();
         assert_eq!(json["jpeg_quality"], 92);
+        assert_eq!(json["format"], "jpeg");
         assert_eq!(json["subfolder"], "watermarked");
         assert_eq!(json["position"], "bottom_right");
         assert_eq!(json["filter_favorites_enabled"], false);

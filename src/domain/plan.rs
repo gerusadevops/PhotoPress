@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::domain::options::{Options, Position, WatermarkSize};
+use crate::domain::options::{Options, OutputFormat, Position, WatermarkSize};
 
 /// A single input/output pair to process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct WatermarkSpec {
 pub struct RenderPlan {
     pub resize_to: Option<(u32, u32)>,
     pub quality: u8,
+    pub format: OutputFormat,
     pub watermark: Option<WatermarkSpec>,
 }
 
@@ -33,6 +34,7 @@ impl RenderPlan {
         Self {
             resize_to,
             quality: options.effective_jpeg_quality(),
+            format: options.compression.format,
             watermark: watermark_spec(options, options.watermark_size()),
         }
     }
@@ -49,6 +51,7 @@ impl RenderPlan {
         Self {
             resize_to: None,
             quality: options.effective_jpeg_quality(),
+            format: options.compression.format,
             watermark: watermark_spec(options, size),
         }
     }
@@ -135,6 +138,7 @@ mod tests {
         let plan = RenderPlan::for_output(&options, 4000, 3000);
         assert_eq!(plan.resize_to, Some((1000, 750)));
         assert_eq!(plan.quality, 92);
+        assert_eq!(plan.format, OutputFormat::Jpeg);
 
         let plan = RenderPlan::for_output(&options, 800, 600);
         assert_eq!(plan.resize_to, None);

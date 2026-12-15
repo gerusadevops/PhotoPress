@@ -26,7 +26,7 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 
 ### 📦 Compression and resizing
 
-- Adjust **JPEG quality** with an estimated size preview per file.
+- Choose the output **format** (**JPEG**, **HEIF/HEIC**, or **PNG**) and quality with an estimated size preview per file (PNG is lossless).
 - Limit the **longest side** of images (never upscales small images).
 - High-quality resizing with a Lanczos filter.
 - Compression is applied before the watermark, so watermark pixel sizes refer to the final image.
@@ -39,7 +39,7 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 - **Position**: corners, centered edges, center, or **tiled**.
 - **Size** relative to the photo width (percentage) or in fixed pixels.
 - **Opacity** control and automatic proportional margins.
-- If only the watermark is enabled, the JPEG is saved at maximum quality.
+- If only the watermark is enabled, lossy formats are saved at maximum quality (PNG is always lossless).
 
 ### 👁️ Preview
 
@@ -47,7 +47,7 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 - Resizable divider between the options panel and the preview, which remembers its last width.
 - Zoom up to 4× with trackpad pinch or Ctrl/Cmd + scroll, anchored under the pointer; pan by dragging or with two-finger trackpad scrolling, and press Space to reset.
 - Navigate between photos in the folder with a thumbnail strip.
-- **Procedure pipeline**: Compression, Watermark, and Filter favorites live in a single chain of removable, toggleable procedures. Compression and Watermark are present by default, and procedures can be added back from **Add process**.
+- **Procedure pipeline**: Compression, Watermark, and Filter favorites live in a single chain of removable, toggleable procedures. Compression and Watermark are present by default, and procedures can be added back from **Add process**. Procedures with settings can be collapsed into a compact summary by clicking their header, and their collapsed state is remembered between sessions.
 - **Favorites**: mark photos with `M` or the thumbnail marker. **Filter favorites** appears automatically in the pipeline when marking a favorite, exports only favorite photos, updates the batch statistics, and dims non-favorite photos in the preview.
 - Estimated final size and total savings before exporting.
 
@@ -62,6 +62,9 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 
 ### ⚡ Performance and control
 
+- **GPU acceleration** using `wgpu` compute shaders: Metal on macOS, Vulkan/DirectX 12 on Windows, and Vulkan on Linux. It accelerates JPEG encoding and Lanczos resizing (plus tiled watermark compositing on large images), automatically choosing the CPU path for small images or stages where GPU synchronization would be slower.
+- Automatic **CPU fallback** when no compatible GPU or driver is available; no extra native dependencies are required. Set `PHOTOPRESS_DISABLE_GPU=1` to force CPU processing.
+- The final report shows the GPU adapter/backend used or whether CPU fallback was active.
 - **Parallel** processing using all CPU cores.
 - Progress bar, current file, and the ability to **cancel** at any time.
 - Final report with processed files, skipped files, detailed errors, elapsed time, and size reduction.
@@ -82,19 +85,29 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 | --- | --- |
 | Input (photos) | JPG, JPEG |
 | Watermark | PNG, JPG, JPEG, WebP, BMP |
-| Output | JPEG |
+| Output | JPEG, HEIF (`.heic`), PNG |
 
 ## Requirements
 
 - Stable [Rust](https://www.rust-lang.org/) (the project uses *edition 2024*).
-- On **Linux**, the libraries needed to build graphical interfaces:
+- HEIF export uses the native ImageIO framework on **macOS** and
+  [libheif](https://github.com/strukturag/libheif) on **Windows** and **Linux**
+  (with an HEVC encoder such as x265).
+- GPU acceleration requires a working Metal (macOS), DirectX 12/Vulkan (Windows),
+  or Vulkan (Linux) driver. When unavailable, PhotoPress automatically uses the
+  CPU path.
+- On **Linux**, the libraries needed to build graphical interfaces and HEIF support:
 
 ```bash
 sudo apt-get install -y \
   libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
   libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
-  libxcb-xfixes0-dev pkg-config
+  libxcb-xfixes0-dev pkg-config libheif-dev libheif-plugin-x265
 ```
+
+- On **Windows**, install libheif with an HEVC encoder using
+  [vcpkg](https://vcpkg.io/) (for example `cargo vcpkg -v build` with
+  `cargo-vcpkg`).
 
 ## Installation and building
 
@@ -155,7 +168,8 @@ On **macOS**, Finder doesn't show "Open with" for folders, so the entry is insta
 │   │   ├── decode.rs        # JPEG decoding and EXIF orientation
 │   │   ├── transform.rs     # Resizing
 │   │   ├── watermark.rs     # Watermark compositing
-│   │   ├── encode.rs        # JPEG encoding and metadata
+│   │   ├── encode.rs        # JPEG, HEIF, and PNG encoding and metadata
+│   │   ├── gpu/             # wgpu compute: JPEG DCT, resize, watermark overlay
 │   │   ├── thumbs.rs        # Thumbnails
 │   │   └── pipeline.rs      # Shared batch + preview rendering
 │   ├── app/                 # Use cases and orchestration
@@ -196,6 +210,6 @@ User settings are stored in the operating system's configuration directory, unde
 
 ## Technology
 
-Built in **Rust** on top of [egui/eframe](https://github.com/emilk/egui), with [image](https://github.com/image-rs/image) for decoding and encoding, [Rayon](https://github.com/rayon-rs/rayon) for parallel processing, [rfd](https://github.com/PolyMeilex/rfd) for native dialogs, and [img-parts](https://github.com/forensicmatt/img-parts) for JPEG metadata handling.
+Built in **Rust** on top of [egui/eframe](https://github.com/emilk/egui), with [image](https://github.com/image-rs/image) for decoding and encoding, [wgpu](https://wgpu.rs/) for GPU compute and presentation, [Rayon](https://github.com/rayon-rs/rayon) for parallel processing, [rfd](https://github.com/PolyMeilex/rfd) for native dialogs, [img-parts](https://github.com/forensicmatt/img-parts) for JPEG metadata handling, native **ImageIO** via `objc2-image-io` for HEIF on macOS, and [libheif-rs](https://github.com/Cykooz/libheif-rs) for HEIF on other platforms.
 
 The fonts and icons included in `assets/fonts` belong to their respective projects and retain their original licenses (see `assets/fonts/OFL.txt` and `assets/fonts/lucide-icons-LICENSE.txt`).

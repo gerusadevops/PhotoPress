@@ -24,6 +24,7 @@ pub struct Report {
     pub elapsed: Duration,
     pub input_bytes: u64,
     pub output_bytes: u64,
+    pub gpu: Option<String>,
 }
 
 pub enum BatchEvent {
@@ -45,6 +46,7 @@ pub fn spawn(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let started = Instant::now();
+        crate::imaging::gpu::reset_usage();
         let total = jobs.len();
         let done = AtomicUsize::new(0);
         let processed = AtomicUsize::new(0);
@@ -106,6 +108,9 @@ pub fn spawn(
             elapsed: started.elapsed(),
             input_bytes: input_bytes.load(Ordering::Relaxed),
             output_bytes: output_bytes.load(Ordering::Relaxed),
+            gpu: crate::imaging::gpu::was_used()
+                .then(crate::imaging::gpu::active_summary)
+                .flatten(),
         };
         let _ = sender.send(BatchEvent::Finished(report));
     })

@@ -32,7 +32,14 @@ jobs:
           sudo apt-get install -y \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev pkg-config
+            libxcb-xfixes0-dev pkg-config \
+            libheif-dev libheif-plugin-x265
+
+      - name: Install Windows HEIF dependencies
+        if: runner.os == 'Windows'
+        run: |
+          cargo install cargo-vcpkg --locked
+          cargo vcpkg -v build
 
       - name: Test
         run: cargo test --locked

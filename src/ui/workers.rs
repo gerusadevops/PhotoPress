@@ -1,15 +1,19 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use image::RgbaImage;
 
+use crate::app::controller::{AppController, BatchHandle};
+use crate::app::estimate::estimate_output_size;
 use crate::app::preview::{self, PreviewSource};
-use crate::domain::options::ExifMode;
+use crate::app::scan::FolderStats;
+use crate::domain::options::{ExifMode, Options};
 use crate::imaging::thumbs;
-use crate::ui::state::THUMB_EDGE;
+use crate::infra::favorites::Favorites;
+use crate::ui::state::{PreviewScanKey, THUMB_EDGE};
 
 /// Generic background worker: requests are handled on a dedicated thread (or a
 /// small Rayon pool) and results are streamed back to the UI thread.
@@ -88,7 +92,7 @@ pub struct ThumbnailRequest {
 pub struct ThumbnailResult {
     pub generation: u64,
     pub index: usize,
-    pub image: Result<Vec<u8>, String>,
+    pub image: Result<egui::ColorImage, String>,
 }
 
 struct ThumbnailJob {
@@ -137,7 +141,13 @@ pub fn spawn_thumbnail_worker(ctx: egui::Context) -> ThumbnailWorker {
     let worker = Worker::spawn(ctx, threads, false, move |job: ThumbnailJob| {
         let image = if job.epoch == job_epoch.load(Ordering::SeqCst) {
             thumbs::generate_square_thumbnail(&job.request.path, THUMB_EDGE)
-                .map(RgbaImage::into_raw)
+                .map(|image| {
+                    let raw = image.into_raw();
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [THUMB_EDGE as usize, THUMB_EDGE as usize],
+                        &raw,
+                    )
+                })
                 .map_err(|error| format!("{error:#}"))
         } else {
             Err("cancelled".to_string())
@@ -158,26 +168,186 @@ pub struct PreviewRequest {
     pub generation: u64,
     pub path: PathBuf,
     pub exif_mode: ExifMode,
+    pub options: Options,
+    pub watermark_image: Option<Arc<RgbaImage>>,
+    pub watermark_path: Option<PathBuf>,
+}
+
+pub struct RenderedPreview {
+    pub color: egui::ColorImage,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub estimated_bytes: Option<u64>,
+    pub original_bytes: Option<u64>,
 }
 
 pub struct PreviewResult {
     pub generation: u64,
     pub path: PathBuf,
     pub exif_mode: ExifMode,
-    pub result: Result<PreviewSource, String>,
+    pub options: Options,
+    pub watermark_path: Option<PathBuf>,
+    pub result: Result<RenderedPreview, String>,
 }
 
 pub type PreviewWorker = Worker<PreviewRequest, PreviewResult>;
 
 pub fn spawn_preview_worker(ctx: egui::Context) -> PreviewWorker {
-    Worker::spawn(ctx, 1, true, |request: PreviewRequest| {
-        let result = preview::load_preview_base(&request.path, request.exif_mode);
+    let cache: Arc<Mutex<Option<((PathBuf, ExifMode), Arc<PreviewSource>)>>> =
+        Arc::new(Mutex::new(None));
+    Worker::spawn(ctx, 1, true, move |request: PreviewRequest| {
+        let result = render_preview(&request, &cache);
         PreviewResult {
             generation: request.generation,
             path: request.path,
             exif_mode: request.exif_mode,
+            options: request.options,
+            watermark_path: request.watermark_path,
             result,
         }
+    })
+}
+
+fn render_preview(
+    request: &PreviewRequest,
+    cache: &Mutex<Option<((PathBuf, ExifMode), Arc<PreviewSource>)>>,
+) -> Result<RenderedPreview, String> {
+    let source = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_reload = guard.as_ref().is_none_or(|((path, exif_mode), _)| {
+            *path != request.path || *exif_mode != request.exif_mode
+        });
+        if needs_reload {
+            let loaded = Arc::new(preview::load_preview_base(
+                &request.path,
+                request.exif_mode,
+            )?);
+            *guard = Some((
+                (request.path.clone(), request.exif_mode),
+                Arc::clone(&loaded),
+            ));
+            loaded
+        } else {
+            Arc::clone(&guard.as_ref().expect("checked above").1)
+        }
+    };
+    let rendered = preview::compose_preview(
+        &source.base,
+        source.original_width,
+        source.original_height,
+        request.watermark_image.as_deref(),
+        &request.options,
+    );
+    let estimated_bytes = estimate_output_size(
+        &rendered,
+        &request.options,
+        source.original_width,
+        source.original_height,
+    );
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [rendered.width() as usize, rendered.height() as usize],
+        rendered.as_raw(),
+    );
+    let original_bytes = std::fs::metadata(&request.path).ok().map(|meta| meta.len());
+    Ok(RenderedPreview {
+        color,
+        original_width: source.original_width,
+        original_height: source.original_height,
+        estimated_bytes,
+        original_bytes,
+    })
+}
+
+pub struct FolderScanRequest {
+    pub generation: u64,
+    pub scan_key: PreviewScanKey,
+    pub options: Options,
+    pub favorites: Favorites,
+}
+
+pub struct FolderScanOutput {
+    pub jobs: Vec<PathBuf>,
+    pub favorite_flags: Vec<bool>,
+}
+
+pub struct FolderScanResult {
+    pub generation: u64,
+    pub scan_key: PreviewScanKey,
+    pub result: Result<FolderScanOutput, String>,
+}
+
+pub type FolderScanWorker = Worker<FolderScanRequest, FolderScanResult>;
+
+pub fn spawn_folder_scan_worker(ctx: egui::Context) -> FolderScanWorker {
+    Worker::spawn(ctx, 1, true, |request: FolderScanRequest| {
+        let result =
+            AppController::collect_jobs(&request.scan_key.source, &request.options).map(|jobs| {
+                let jobs: Vec<PathBuf> = jobs.into_iter().map(|job| job.input).collect();
+                let favorite_flags = request
+                    .favorites
+                    .favorite_flags(&request.scan_key.source, &jobs);
+                FolderScanOutput {
+                    jobs,
+                    favorite_flags,
+                }
+            });
+        FolderScanResult {
+            generation: request.generation,
+            scan_key: request.scan_key,
+            result,
+        }
+    })
+}
+
+pub struct FolderStatsRequest {
+    pub generation: u64,
+    pub source: PathBuf,
+    pub options: Options,
+    pub favorites: Favorites,
+}
+
+pub struct FolderStatsResult {
+    pub generation: u64,
+    pub result: Result<FolderStats, String>,
+}
+
+pub type FolderStatsWorker = Worker<FolderStatsRequest, FolderStatsResult>;
+
+pub fn spawn_folder_stats_worker(ctx: egui::Context) -> FolderStatsWorker {
+    Worker::spawn(ctx, 1, true, |request: FolderStatsRequest| {
+        let result =
+            AppController::folder_stats(&request.source, &request.options, &request.favorites);
+        FolderStatsResult {
+            generation: request.generation,
+            result,
+        }
+    })
+}
+
+pub struct StartBatchRequest {
+    pub source: PathBuf,
+    pub options: Options,
+    pub watermark: Option<Arc<RgbaImage>>,
+    pub favorites: Favorites,
+}
+
+pub struct StartBatchResult {
+    pub result: Result<BatchHandle, String>,
+}
+
+pub type StartBatchWorker = Worker<StartBatchRequest, StartBatchResult>;
+
+pub fn spawn_start_batch_worker(ctx: egui::Context) -> StartBatchWorker {
+    Worker::spawn(ctx, 1, true, |request: StartBatchRequest| {
+        let result = AppController::start_batch(
+            &request.source,
+            &request.options,
+            request.watermark,
+            &request.favorites,
+        );
+        StartBatchResult { result }
     })
 }
 
@@ -238,6 +408,6 @@ mod tests {
         assert_eq!(result.generation, 1);
         assert_eq!(result.index, 0);
         let edge = THUMB_EDGE as usize;
-        assert_eq!(result.image.unwrap().len(), edge * edge * 4);
+        assert_eq!(result.image.unwrap().resolution(), [edge, edge]);
     }
 }

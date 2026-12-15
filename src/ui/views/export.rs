@@ -2,7 +2,6 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, RichText};
 
-use crate::app::controller::AppController;
 use crate::domain::options::validate_subfolder;
 use crate::ui::app::PhotoPressApp;
 use crate::ui::format::{estimate_folder_output, format_bytes, percent_change};
@@ -10,6 +9,7 @@ use crate::ui::state::{Notice, Running};
 use crate::ui::theme::{
     COLOR_ACCENT, COLOR_ERROR, COLOR_ON_ACCENT, COLOR_SUCCESS, COLOR_WARNING, FONT_BODY,
 };
+use crate::ui::workers::StartBatchRequest;
 
 impl PhotoPressApp {
     pub(crate) fn can_process(&self) -> bool {
@@ -45,25 +45,43 @@ impl PhotoPressApp {
             None
         };
 
-        let handle =
-            AppController::start_batch(&source, &self.options, watermark, &self.favorites)?;
-
-        self.running = Some(Running {
-            receiver: handle.receiver,
-            cancel: handle.cancel,
-            output_dir: handle.output_dir,
-            done: 0,
-            total: handle.total,
-            current: String::new(),
+        self.export_starting = true;
+        self.start_batch_worker.send(StartBatchRequest {
+            source,
+            options: self.options.clone(),
+            watermark,
+            favorites: self.favorites.clone(),
         });
-        self.report = None;
-        self.notice = None;
         Ok(())
+    }
+
+    pub(crate) fn drain_export_start(&mut self) {
+        while let Ok(result) = self.start_batch_worker.try_recv() {
+            self.export_starting = false;
+            match result.result {
+                Ok(handle) => {
+                    self.running = Some(Running {
+                        receiver: handle.receiver,
+                        cancel: handle.cancel,
+                        output_dir: handle.output_dir,
+                        done: 0,
+                        total: handle.total,
+                        current: String::new(),
+                    });
+                    self.report = None;
+                    self.notice = None;
+                }
+                Err(error) => {
+                    self.notice = Some(Notice::error(error));
+                }
+            }
+        }
     }
 
     pub(crate) fn action_section(&mut self, ui: &mut egui::Ui) {
         let can_process = self.can_process();
         let running = self.running.is_some();
+        let starting = self.export_starting;
 
         let filter_favorites = self.options.filter.filter_favorites_enabled;
         let stats_text = self
@@ -102,7 +120,7 @@ impl PhotoPressApp {
                 }
             });
 
-        let ready = can_process && !running;
+        let ready = can_process && !running && !starting;
 
         ui.horizontal(|ui| {
             let button = if ready {
@@ -126,6 +144,9 @@ impl PhotoPressApp {
                 && let Some(job) = &self.running
             {
                 job.cancel.store(true, Ordering::Relaxed);
+            }
+            if starting {
+                ui.label("Scanning folder…");
             }
             if let Some(text) = stats_text {
                 ui.separator();

@@ -23,12 +23,19 @@ impl ProcessKind {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Compression => "Re-encode JPEGs and optionally limit their longest side.",
+            Self::Compression => {
+                "Re-encode JPEGs as JPEG, HEIF, or PNG and optionally limit their longest side."
+            }
             Self::Watermark => "Draw a watermark on the exported photos.",
             Self::FilterFavorites => {
                 "Export only the photos marked as favorites (press M or click the thumbnail marker)."
             }
         }
+    }
+
+    /// Only procedures with editable settings can be collapsed into a summary.
+    pub fn has_settings(self) -> bool {
+        matches!(self, Self::Compression | Self::Watermark)
     }
 }
 
@@ -141,6 +148,13 @@ mod tests {
         assert_eq!(kinds, vec![ProcessKind::Watermark]);
         queue.remove(10);
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn only_processes_with_settings_support_collapsing() {
+        assert!(ProcessKind::Compression.has_settings());
+        assert!(ProcessKind::Watermark.has_settings());
+        assert!(!ProcessKind::FilterFavorites.has_settings());
     }
 
     #[test]

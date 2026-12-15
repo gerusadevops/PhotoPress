@@ -27,34 +27,25 @@ pub fn render(
     size: WatermarkSize,
     opacity_pct: u32,
 ) -> RgbaImage {
-    let mut canvas = base.to_rgba8();
-    if watermark.width() == 0
-        || watermark.height() == 0
-        || canvas.width() == 0
-        || canvas.height() == 0
-        || opacity_pct == 0
-    {
-        return canvas;
-    }
+    render_on_canvas(base.to_rgba8(), watermark, position, size, opacity_pct)
+}
 
-    let target_width = match size {
-        WatermarkSize::Percent(pct) => {
-            if pct == 0 {
-                return canvas;
-            }
-            (f64::from(canvas.width()) * f64::from(pct) / 100.0)
-                .round()
-                .max(1.0) as u32
-        }
-        WatermarkSize::Pixels(px) => {
-            if px == 0 {
-                return canvas;
-            }
-            px
-        }
+pub(crate) fn render_on_canvas(
+    mut canvas: RgbaImage,
+    watermark: &RgbaImage,
+    position: Position,
+    size: WatermarkSize,
+    opacity_pct: u32,
+) -> RgbaImage {
+    let Some(scaled) = prepare_for_canvas(
+        watermark,
+        canvas.width(),
+        canvas.height(),
+        size,
+        opacity_pct,
+    ) else {
+        return canvas;
     };
-    let scaled = scale_watermark(watermark, target_width, canvas.width(), canvas.height());
-    let scaled = apply_opacity(&scaled, opacity_pct);
 
     let canvas_w = i64::from(canvas.width());
     let canvas_h = i64::from(canvas.height());
@@ -102,6 +93,41 @@ pub fn render(
     }
 
     canvas
+}
+
+pub(crate) fn prepare_for_canvas(
+    watermark: &RgbaImage,
+    canvas_width: u32,
+    canvas_height: u32,
+    size: WatermarkSize,
+    opacity_pct: u32,
+) -> Option<RgbaImage> {
+    if watermark.width() == 0
+        || watermark.height() == 0
+        || canvas_width == 0
+        || canvas_height == 0
+        || opacity_pct == 0
+    {
+        return None;
+    }
+    let target_width = match size {
+        WatermarkSize::Percent(pct) => {
+            if pct == 0 {
+                return None;
+            }
+            (f64::from(canvas_width) * f64::from(pct) / 100.0)
+                .round()
+                .max(1.0) as u32
+        }
+        WatermarkSize::Pixels(px) => {
+            if px == 0 {
+                return None;
+            }
+            px
+        }
+    };
+    let scaled = scale_watermark(watermark, target_width, canvas_width, canvas_height);
+    Some(apply_opacity(&scaled, opacity_pct))
 }
 
 fn scale_watermark(

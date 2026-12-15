@@ -60,6 +60,10 @@ fn run_app(initial_folder: Option<PathBuf>) -> eframe::Result {
         .num_threads(threads)
         .build_global();
 
+    std::thread::spawn(|| {
+        photopress::imaging::gpu::warm_up();
+    });
+
     let initial_settings = AppController::load_settings();
     let window_size = initial_settings.window_size.unwrap_or([980.0, 820.0]);
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32};
 
 use crate::app::controller::AppController;
-use crate::domain::options::{Position, SizeMode};
+use crate::domain::options::{Position, SizeMode, WatermarkOptions};
 use crate::imaging::watermark;
 use crate::ui::app::PhotoPressApp;
 use crate::ui::state::{Notice, WatermarkEntry};
@@ -144,6 +144,15 @@ impl PhotoPressApp {
                 None
             }
         })
+    }
+
+    pub(crate) fn watermark_summary(&self) -> String {
+        let details = watermark_summary_text(&self.options.watermark);
+        if self.watermark_path.is_some() {
+            details
+        } else {
+            format!("No image · {details}")
+        }
     }
 
     pub(crate) fn watermark_settings(&mut self, ui: &mut egui::Ui) {
@@ -305,5 +314,47 @@ impl PhotoPressApp {
         {
             self.load_watermark_file(path);
         }
+    }
+}
+
+fn watermark_summary_text(options: &WatermarkOptions) -> String {
+    let size = match options.size_mode {
+        SizeMode::Percent => format!("{} %", options.scale_pct),
+        SizeMode::Pixels => format!("{} px", options.scale_px),
+    };
+    let mut summary = format!("{} · {size}", options.position.label());
+    if options.opacity_pct < 100 {
+        summary.push_str(&format!(" · {} % opacity", options.opacity_pct));
+    }
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::watermark_summary_text;
+    use crate::domain::options::{Position, SizeMode, WatermarkOptions};
+
+    #[test]
+    fn watermark_summary_reflects_position_size_and_opacity() {
+        let mut options = WatermarkOptions {
+            position: Position::Center,
+            size_mode: SizeMode::Percent,
+            scale_pct: 40,
+            ..WatermarkOptions::default()
+        };
+        assert_eq!(watermark_summary_text(&options), "Center · 40 %");
+
+        options.opacity_pct = 70;
+        assert_eq!(
+            watermark_summary_text(&options),
+            "Center · 40 % · 70 % opacity"
+        );
+
+        options.size_mode = SizeMode::Pixels;
+        options.scale_px = 200;
+        assert_eq!(
+            watermark_summary_text(&options),
+            "Center · 200 px · 70 % opacity"
+        );
     }
 }

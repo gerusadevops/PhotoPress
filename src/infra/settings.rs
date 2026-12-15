@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::brand::CONFIG_DIR_NAME;
 use crate::domain::options::Options;
+use crate::domain::process::ProcessKind;
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
@@ -18,6 +19,7 @@ pub struct Settings {
     pub last_watermark: Option<String>,
     pub window_size: Option<[f32; 2]>,
     pub options_panel_width: Option<f32>,
+    pub collapsed_processes: Vec<ProcessKind>,
 }
 
 impl Default for Settings {
@@ -29,6 +31,7 @@ impl Default for Settings {
             last_watermark: None,
             window_size: None,
             options_panel_width: None,
+            collapsed_processes: Vec::new(),
         }
     }
 }
@@ -137,6 +140,7 @@ mod tests {
         settings.last_watermark = Some("logo.png".to_string());
         settings.window_size = Some([1200.0, 800.0]);
         settings.options_panel_width = Some(640.0);
+        settings.collapsed_processes = vec![ProcessKind::Compression];
 
         settings.save_to(&path);
         assert_eq!(Settings::load_from(&path), settings);
@@ -164,6 +168,7 @@ mod tests {
         assert_eq!(settings.options.watermark.scale_pct, 20);
         assert_eq!(settings.window_size, None);
         assert_eq!(settings.options_panel_width, None);
+        assert!(settings.collapsed_processes.is_empty());
         assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
     }
 }

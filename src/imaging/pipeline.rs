@@ -5,7 +5,7 @@ use image::{DynamicImage, RgbaImage};
 
 use crate::domain::options::ValidatedOptions;
 use crate::domain::plan::{Job, RenderPlan};
-use crate::imaging::{decode, encode, transform, watermark};
+use crate::imaging::{decode, encode, gpu, transform, watermark};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -20,6 +20,9 @@ pub fn render_with_plan(
     watermark: Option<&RgbaImage>,
     plan: &RenderPlan,
 ) -> Result<RgbaImage> {
+    if let Some(rendered) = gpu::render_plan(base, watermark, plan) {
+        return Ok(rendered);
+    }
     let resized;
     let working: &DynamicImage = match plan.resize_to {
         Some((width, height)) => {
@@ -68,11 +71,12 @@ pub fn process_job(
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
 
-    encode::save_jpeg(
+    encode::save_image(
         &rendered,
         &bytes,
         &job.output,
         plan.quality,
+        plan.format,
         options.output.exif_mode,
     )?;
     Ok(Outcome::Processed)
@@ -81,7 +85,7 @@ pub fn process_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::options::{ExifMode, Options};
+    use crate::domain::options::{ExifMode, Options, OutputFormat};
     use crate::imaging::decode;
     use image::{Rgb, RgbImage, Rgba, RgbaImage};
     use img_parts::ImageEXIF;
@@ -255,6 +259,74 @@ mod tests {
         options.watermark.watermark_enabled = true;
         let options = validated(options);
         assert!(process_job(&job, None, &options).is_err());
+    }
+
+    #[test]
+    fn compression_stage_exports_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            input: dir.path().join("photo.jpg"),
+            output: dir.path().join("watermarked").join("photo.png"),
+        };
+        fs::write(&job.input, jpeg_bytes(80, 60, None)).unwrap();
+
+        let mut options = Options::default();
+        options.compression.format = OutputFormat::Png;
+        let options = validated(options);
+        assert_eq!(
+            process_job(&job, None, &options).unwrap(),
+            Outcome::Processed
+        );
+
+        let bytes = fs::read(&job.output).unwrap();
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        let output = image::open(&job.output).unwrap();
+        assert_eq!((output.width(), output.height()), (80, 60));
+    }
+
+    #[test]
+    fn compression_stage_exports_heif() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            input: dir.path().join("photo.jpg"),
+            output: dir.path().join("watermarked").join("photo.heic"),
+        };
+        fs::write(&job.input, jpeg_bytes(80, 60, None)).unwrap();
+
+        let mut options = Options::default();
+        options.compression.format = OutputFormat::Heif;
+        let options = validated(options);
+        assert_eq!(
+            process_job(&job, None, &options).unwrap(),
+            Outcome::Processed
+        );
+
+        let bytes = fs::read(&job.output).unwrap();
+        assert_eq!(&bytes[4..8], b"ftyp");
+    }
+
+    #[test]
+    fn watermark_only_respects_the_selected_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            input: dir.path().join("photo.jpg"),
+            output: dir.path().join("watermarked").join("photo.png"),
+        };
+        fs::write(&job.input, jpeg_bytes(80, 60, None)).unwrap();
+
+        let mut options = Options::default();
+        options.compression.compression_enabled = false;
+        options.compression.format = OutputFormat::Png;
+        options.watermark.watermark_enabled = true;
+        options.watermark.scale_pct = 20;
+        let options = validated(options);
+        assert_eq!(
+            process_job(&job, Some(&watermark()), &options).unwrap(),
+            Outcome::Processed
+        );
+
+        let bytes = fs::read(&job.output).unwrap();
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 
     #[test]

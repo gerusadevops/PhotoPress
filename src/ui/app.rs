@@ -12,10 +12,15 @@ use crate::domain::process::{ProcessKind, ProcessQueue};
 use crate::infra::favorites::Favorites;
 use crate::infra::settings::{SETTINGS_SCHEMA_VERSION, Settings};
 use crate::ui::icon::load_icon_texture;
-use crate::ui::state::{Notice, Preview, PreviewList, Running, Thumbnails, WatermarkEntry};
+use crate::ui::state::{
+    Notice, Preview, PreviewList, PreviewRequestKey, PreviewScanKey, Running, Thumbnails,
+    WatermarkEntry,
+};
 use crate::ui::theme::{COLOR_TITLE, FONT_TITLE, configure_appearance};
 use crate::ui::workers::{
-    PreviewWorker, ThumbnailWorker, spawn_preview_worker, spawn_thumbnail_worker,
+    FolderScanWorker, FolderStatsWorker, PreviewWorker, StartBatchWorker, ThumbnailWorker,
+    spawn_folder_scan_worker, spawn_folder_stats_worker, spawn_preview_worker,
+    spawn_start_batch_worker, spawn_thumbnail_worker,
 };
 
 const OPTIONS_PANEL_ID: &str = "options-panel";
@@ -30,7 +35,16 @@ pub struct PhotoPressApp {
     pub(crate) thumbnails: Thumbnails,
     pub(crate) preview_worker: PreviewWorker,
     pub(crate) preview_generation: u64,
-    pub(crate) pending_preview: Option<(PathBuf, crate::domain::options::ExifMode)>,
+    pub(crate) pending_preview: Option<PreviewRequestKey>,
+    pub(crate) preview_scan_worker: FolderScanWorker,
+    pub(crate) preview_scan_generation: u64,
+    pub(crate) pending_preview_scan: Option<PreviewScanKey>,
+    pub(crate) stats_worker: FolderStatsWorker,
+    pub(crate) stats_generation: u64,
+    pub(crate) stats_pending: bool,
+    pub(crate) start_batch_worker: StartBatchWorker,
+    pub(crate) export_starting: bool,
+    pub(crate) context_menu_installed: bool,
     pub(crate) preview_error: Option<String>,
     pub(crate) watermark_path: Option<PathBuf>,
     pub(crate) watermark_source: Option<DynamicImage>,
@@ -44,6 +58,7 @@ pub struct PhotoPressApp {
     pub(crate) last_source_folder: Option<PathBuf>,
     pub(crate) saved_settings: Settings,
     pub(crate) options_panel_width: Option<f32>,
+    pub(crate) collapsed_processes: Vec<ProcessKind>,
     pub(crate) last_window_save: Instant,
     pub(crate) folder_stats: Option<Result<crate::app::scan::FolderStats, String>>,
     pub(crate) preview: Option<Preview>,
@@ -82,6 +97,15 @@ impl PhotoPressApp {
             preview_worker: spawn_preview_worker(cc.egui_ctx.clone()),
             preview_generation: 0,
             pending_preview: None,
+            preview_scan_worker: spawn_folder_scan_worker(cc.egui_ctx.clone()),
+            preview_scan_generation: 0,
+            pending_preview_scan: None,
+            stats_worker: spawn_folder_stats_worker(cc.egui_ctx.clone()),
+            stats_generation: 0,
+            stats_pending: false,
+            start_batch_worker: spawn_start_batch_worker(cc.egui_ctx.clone()),
+            export_starting: false,
+            context_menu_installed: AppController::is_context_menu_installed(),
             preview_error: None,
             watermark_path: None,
             watermark_source: None,
@@ -95,6 +119,7 @@ impl PhotoPressApp {
             last_source_folder: settings.last_source_folder.clone(),
             saved_settings: settings.clone(),
             options_panel_width: settings.options_panel_width,
+            collapsed_processes: settings.collapsed_processes.clone(),
             last_window_save: Instant::now(),
             folder_stats: None,
             preview: None,
@@ -183,6 +208,7 @@ impl PhotoPressApp {
             options_panel_width: self
                 .options_panel_width
                 .or(self.saved_settings.options_panel_width),
+            collapsed_processes: self.collapsed_processes.clone(),
         };
         if current == self.saved_settings {
             return;
@@ -190,7 +216,8 @@ impl PhotoPressApp {
         let content_changed = current.options != self.saved_settings.options
             || current.last_source_folder != self.saved_settings.last_source_folder
             || current.last_watermark != self.saved_settings.last_watermark
-            || current.options_panel_width != self.saved_settings.options_panel_width;
+            || current.options_panel_width != self.saved_settings.options_panel_width
+            || current.collapsed_processes != self.saved_settings.collapsed_processes;
         if content_changed || self.last_window_save.elapsed() >= Duration::from_millis(500) {
             current.save();
             self.saved_settings = current;
@@ -203,8 +230,11 @@ impl eframe::App for PhotoPressApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_messages();
+        self.drain_export_start();
         self.sync_watermark();
         self.ensure_watermark_texture(&ctx);
+        self.drain_stats_results();
+        self.drain_preview_scan_results();
         self.drain_preview_results(&ctx);
         self.update_preview(&ctx);
         self.drain_thumbnails(&ctx);
@@ -295,6 +325,7 @@ impl eframe::App for PhotoPressApp {
             options_panel_width: self
                 .options_panel_width
                 .or(self.saved_settings.options_panel_width),
+            collapsed_processes: self.collapsed_processes.clone(),
         };
         settings.save();
     }

@@ -1,12 +1,12 @@
 use image::RgbaImage;
 
-use crate::domain::options::Options;
+use crate::domain::options::{Options, OutputFormat};
 use crate::imaging::encode;
 
-/// Estimates the encoded JPEG size by encoding a downscaled sample and scaling
-/// the result to the final resolution; JPEG size grows roughly with the pixel
-/// count.
-pub fn estimate_jpeg_size(
+/// Estimates the encoded output size by encoding a downscaled sample and
+/// scaling the result to the final resolution; encoded size grows roughly with
+/// the pixel count.
+pub fn estimate_output_size(
     rendered: &RgbaImage,
     options: &Options,
     original_width: u32,
@@ -31,7 +31,12 @@ pub fn estimate_jpeg_size(
         rendered.clone()
     };
 
-    let encoded = encode::encode_jpeg(&sample, options.effective_jpeg_quality()).ok()?;
+    let quality = options.effective_jpeg_quality();
+    let encoded = match options.compression.format {
+        OutputFormat::Jpeg => encode::encode_jpeg(&sample, quality).ok()?,
+        OutputFormat::Png => encode::encode_png(&sample, None, None).ok()?,
+        OutputFormat::Heif => encode::encode_heif(&sample, quality).ok()?,
+    };
     let (final_width, final_height) = options.resized_dimensions(original_width, original_height);
     let sample_pixels = u64::from(sample.width()) * u64::from(sample.height());
     let final_pixels = u64::from(final_width) * u64::from(final_height);
@@ -50,21 +55,45 @@ mod tests {
         let encoded = encode::encode_jpeg(&image, options.effective_jpeg_quality())
             .unwrap()
             .len() as u64;
-        assert_eq!(estimate_jpeg_size(&image, &options, 60, 40), Some(encoded));
+        assert_eq!(
+            estimate_output_size(&image, &options, 60, 40),
+            Some(encoded)
+        );
+    }
+
+    #[test]
+    fn estimate_uses_the_selected_output_format() {
+        let image = RgbaImage::from_pixel(60, 40, Rgba([90, 120, 150, 255]));
+        let mut options = Options::default();
+        options.compression.format = OutputFormat::Png;
+        let encoded = encode::encode_png(&image, None, None).unwrap().len() as u64;
+        assert_eq!(
+            estimate_output_size(&image, &options, 60, 40),
+            Some(encoded)
+        );
+
+        options.compression.format = OutputFormat::Heif;
+        let encoded = encode::encode_heif(&image, options.effective_jpeg_quality())
+            .unwrap()
+            .len() as u64;
+        assert_eq!(
+            estimate_output_size(&image, &options, 60, 40),
+            Some(encoded)
+        );
     }
 
     #[test]
     fn estimate_scales_with_the_final_pixel_count() {
         let image = RgbaImage::from_pixel(60, 40, Rgba([90, 120, 150, 255]));
         let options = Options::default();
-        let base = estimate_jpeg_size(&image, &options, 60, 40).unwrap();
-        let scaled = estimate_jpeg_size(&image, &options, 120, 80).unwrap();
+        let base = estimate_output_size(&image, &options, 60, 40).unwrap();
+        let scaled = estimate_output_size(&image, &options, 120, 80).unwrap();
         assert_eq!(scaled, base * 4);
 
         let mut resized = Options::default();
         resized.compression.resize_enabled = true;
         resized.compression.max_side_px = 120;
-        assert_eq!(estimate_jpeg_size(&image, &resized, 60, 40), Some(base));
+        assert_eq!(estimate_output_size(&image, &resized, 60, 40), Some(base));
     }
 
     #[test]
@@ -73,6 +102,6 @@ mod tests {
         let mut options = Options::default();
         options.compression.compression_enabled = false;
         options.watermark.watermark_enabled = true;
-        assert_eq!(estimate_jpeg_size(&image, &options, 10, 10), None);
+        assert_eq!(estimate_output_size(&image, &options, 10, 10), None);
     }
 }

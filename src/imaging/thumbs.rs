@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -12,10 +14,10 @@ use crate::imaging::decode;
 /// center-cropped thumbnail. Uses the embedded EXIF thumbnail when present and
 /// falls back to decoding the full image otherwise.
 pub fn generate_square_thumbnail(path: &Path, edge: u32) -> Result<RgbaImage> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if let Some(image) = embedded_thumbnail(&bytes) {
+    if let Some(image) = embedded_thumbnail_from_file(path) {
         return Ok(square_thumbnail(&image, edge));
     }
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let decoded = decode::decode_upright_scaled(
         &bytes,
         ExifMode::OrientationOnly,
@@ -36,48 +38,58 @@ pub fn square_thumbnail(image: &DynamicImage, edge: u32) -> RgbaImage {
         .to_rgba8()
 }
 
-fn embedded_thumbnail(jpeg: &[u8]) -> Option<DynamicImage> {
-    let tiff = exif_tiff(jpeg)?;
-    let (thumbnail, orientation) = parse_thumbnail(tiff)?;
-    let mut image = image::load_from_memory_with_format(thumbnail, ImageFormat::Jpeg).ok()?;
-    if let Some(orientation) = orientation {
-        image.apply_orientation(orientation);
-    }
-    if image.width() < 16 || image.height() < 16 {
+/// Reads only the JPEG header segments needed to find the embedded EXIF
+/// thumbnail, avoiding loading entire (often large) camera files up front.
+fn embedded_thumbnail_from_file(path: &Path) -> Option<DynamicImage> {
+    let mut file = File::open(path).ok()?;
+    let mut soi = [0u8; 2];
+    file.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8] {
         return None;
     }
-    Some(image)
-}
-
-/// Returns the TIFF payload of the first APP1 EXIF segment.
-fn exif_tiff(jpeg: &[u8]) -> Option<&[u8]> {
-    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
-        return None;
-    }
-    let mut offset = 2usize;
-    while offset + 4 <= jpeg.len() {
-        if jpeg[offset] != 0xFF {
+    loop {
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).ok()?;
+        if byte[0] != 0xFF {
             return None;
         }
-        let marker = jpeg[offset + 1];
-        if marker == 0xFF {
-            offset += 1;
-            continue;
+        let mut marker = 0xFF;
+        while marker == 0xFF {
+            file.read_exact(&mut byte).ok()?;
+            marker = byte[0];
         }
         if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        let length = usize::from(u16::from_be_bytes([jpeg[offset + 2], jpeg[offset + 3]]));
-        if length < 2 || offset + 2 + length > jpeg.len() {
             return None;
         }
-        let payload = &jpeg[offset + 4..offset + 2 + length];
-        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
-            return Some(&payload[6..]);
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
         }
-        offset += 2 + length;
+        let mut length_bytes = [0u8; 2];
+        file.read_exact(&mut length_bytes).ok()?;
+        let length = usize::from(u16::from_be_bytes(length_bytes));
+        if length < 2 {
+            return None;
+        }
+        let payload_len = length - 2;
+        if marker == 0xE1 {
+            let mut payload = vec![0u8; payload_len];
+            file.read_exact(&mut payload).ok()?;
+            if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
+                let (thumbnail, orientation) = parse_thumbnail(tiff)?;
+                let mut image =
+                    image::load_from_memory_with_format(thumbnail, ImageFormat::Jpeg).ok()?;
+                if let Some(orientation) = orientation {
+                    image.apply_orientation(orientation);
+                }
+                if image.width() < 16 || image.height() < 16 {
+                    return None;
+                }
+                return Some(image);
+            }
+            continue;
+        }
+        file.seek(SeekFrom::Current(payload_len as i64)).ok()?;
     }
-    None
 }
 
 fn parse_thumbnail(tiff: &[u8]) -> Option<(&[u8], Option<Orientation>)> {
@@ -270,6 +282,31 @@ mod tests {
         let thumbnail_jpeg = solid_jpeg(40, 30, [255, 0, 0]);
         let jpeg = jpeg_with_embedded_thumbnail(main_jpeg, &thumbnail_jpeg, 1);
         std::fs::write(&path, jpeg).unwrap();
+
+        let thumbnail = generate_square_thumbnail(&path, 16).unwrap();
+        let pixel = thumbnail.get_pixel(8, 8);
+        assert!(
+            pixel[0] > 200 && pixel[2] < 60,
+            "expected the embedded red thumbnail, got {pixel:?}"
+        );
+    }
+
+    #[test]
+    fn reads_embedded_thumbnail_after_other_header_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+
+        let main_jpeg = solid_jpeg(80, 60, [0, 0, 255]);
+        let thumbnail_jpeg = solid_jpeg(40, 30, [255, 0, 0]);
+        let jpeg = jpeg_with_embedded_thumbnail(main_jpeg, &thumbnail_jpeg, 1);
+        let mut app0 = vec![0xFF, 0xE0, 0x00, 0x10];
+        app0.extend_from_slice(b"JFIF\0");
+        app0.extend_from_slice(&[0u8; 9]);
+        let mut with_app0 = Vec::new();
+        with_app0.extend_from_slice(&jpeg[..2]);
+        with_app0.extend_from_slice(&app0);
+        with_app0.extend_from_slice(&jpeg[2..]);
+        std::fs::write(&path, with_app0).unwrap();
 
         let thumbnail = generate_square_thumbnail(&path, 16).unwrap();
         let pixel = thumbnail.get_pixel(8, 8);

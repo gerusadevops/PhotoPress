@@ -5,20 +5,19 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use eframe::egui::{TextureHandle, Vec2};
-use image::DynamicImage;
 
 use crate::app::batch::BatchEvent;
-use crate::domain::options::ExifMode;
+use crate::domain::options::{ExifMode, Options};
 
 pub const THUMB_EDGE: u32 = 64;
 
 pub struct Preview {
     pub path: PathBuf,
-    pub base: DynamicImage,
     pub original_width: u32,
     pub original_height: u32,
+    pub original_bytes: Option<u64>,
     pub base_exif_mode: ExifMode,
-    pub options: crate::domain::options::Options,
+    pub options: Options,
     pub watermark_path: Option<PathBuf>,
     pub estimated_bytes: Option<u64>,
     pub texture: TextureHandle,
@@ -28,6 +27,14 @@ pub struct Preview {
     pub pan: Vec2,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewRequestKey {
+    pub path: PathBuf,
+    pub exif_mode: ExifMode,
+    pub options: Options,
+    pub watermark_path: Option<PathBuf>,
+}
+
 pub struct PreviewList {
     pub scan_key: PreviewScanKey,
     pub jobs: Vec<PathBuf>,
@@ -35,6 +42,7 @@ pub struct PreviewList {
     pub error: Option<String>,
     pub load_failed: bool,
     pub failed: Vec<bool>,
+    pub favorite_flags: Arc<Vec<bool>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

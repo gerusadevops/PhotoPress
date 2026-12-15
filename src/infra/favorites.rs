@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +57,34 @@ fn relative_key(root: &Path, path: &Path) -> Option<String> {
     normalize_relative(canonical_path.strip_prefix(&canonical_root).ok()?)
 }
 
+/// Borrowed view of the favorites stored for one folder. Resolving the
+/// canonical folder key once avoids a filesystem syscall on every lookup.
+pub struct FolderFavorites<'a> {
+    root: &'a Path,
+    files: Option<&'a BTreeSet<String>>,
+}
+
+impl FolderFavorites<'_> {
+    pub fn contains(&self, path: &Path) -> bool {
+        let Some(files) = self.files else {
+            return false;
+        };
+        relative_key(self.root, path).is_some_and(|relative| files.contains(&relative))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_none_or(BTreeSet::is_empty)
+    }
+}
+
 impl Favorites {
+    pub fn for_folder<'a>(&'a self, root: &'a Path) -> FolderFavorites<'a> {
+        FolderFavorites {
+            root,
+            files: self.folders.get(&folder_key(root)),
+        }
+    }
+
     pub fn load() -> Self {
         favorites_path().map_or_else(Self::default, |path| Self::load_from(&path))
     }
@@ -96,12 +123,16 @@ impl Favorites {
     }
 
     pub fn is_favorite(&self, root: &Path, path: &Path) -> bool {
-        let Some(relative) = relative_key(root, path) else {
-            return false;
-        };
-        self.folders
-            .get(&folder_key(root))
-            .is_some_and(|files| files.contains(&relative))
+        self.for_folder(root).contains(path)
+    }
+
+    /// Favorite state for each path, resolved in one pass over the folder.
+    pub fn favorite_flags(&self, root: &Path, paths: &[PathBuf]) -> Vec<bool> {
+        let lookup = self.for_folder(root);
+        if lookup.is_empty() {
+            return vec![false; paths.len()];
+        }
+        paths.iter().map(|path| lookup.contains(path)).collect()
     }
 
     /// Toggles the favorite state of `path` inside `root` and returns whether
@@ -199,9 +230,28 @@ mod tests {
 
         let favorites = Favorites::load_from(&path);
         assert_eq!(favorites.schema_version, FAVORITES_SCHEMA_VERSION);
+        assert_eq!(favorites.folders.get("/photos").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn favorite_flags_match_is_favorite_for_the_whole_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("photos");
+        let first = root.join("a.jpg");
+        let second = root.join("nested/b.jpg");
+        let third = root.join("c.jpg");
+
+        let mut favorites = Favorites::default();
+        assert!(favorites.toggle(&root, &first));
+        assert!(favorites.toggle(&root, &second));
+
+        let paths = vec![first, second, third];
         assert_eq!(
-            favorites.folders.get("/photos").unwrap().len(),
-            1
+            favorites.favorite_flags(&root, &paths),
+            vec![true, true, false]
         );
+        assert!(favorites.for_folder(&root).contains(&paths[0]));
+        assert!(!favorites.for_folder(&root).contains(&paths[2]));
+        assert_eq!(favorites.favorite_flags(&root, &[]), Vec::<bool>::new());
     }
 }

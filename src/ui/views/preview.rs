@@ -3,18 +3,18 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::app::controller::AppController;
-use crate::app::estimate::estimate_jpeg_size;
-use crate::app::preview::compose_preview;
 use crate::domain::options::validate_subfolder;
 use crate::ui::app::PhotoPressApp;
-use crate::ui::state::{Preview, PreviewList, PreviewScanKey, THUMB_EDGE, ThumbState, step_index};
+use crate::ui::state::{
+    Preview, PreviewList, PreviewRequestKey, PreviewScanKey, ThumbState, step_index,
+};
 use crate::ui::theme::{COLOR_ACCENT, COLOR_BORDER, COLOR_ERROR, COLOR_LABEL, COLOR_SURFACE_DARK};
-use crate::ui::widgets::{muted, texture_from_rgba};
-use crate::ui::workers::{PreviewRequest, ThumbnailRequest};
+use crate::ui::widgets::muted;
+use crate::ui::workers::{FolderScanRequest, PreviewRequest, ThumbnailRequest};
 
 const THUMB_DISPLAY: f32 = 32.0;
 const THUMB_GAP: f32 = 4.0;
+const THUMB_STRIDE: f32 = THUMB_DISPLAY + THUMB_GAP;
 const FAVORITE_MARKER_SIZE: f32 = 9.0;
 const THUMB_STRIP_HEIGHT: f32 = 38.0;
 const THUMB_IDLE_DELAY: Duration = Duration::from_millis(100);
@@ -40,21 +40,11 @@ impl PhotoPressApp {
             preview.zoom = PREVIEW_MIN_ZOOM;
             preview.pan = egui::Vec2::ZERO;
         }
-        if validate_subfolder(&self.options.output.subfolder).is_err() {
+        let Some(scan_key) = self.current_scan_key() else {
             self.preview = None;
             self.preview_list = None;
+            self.pending_preview_scan = None;
             return;
-        }
-        let Some(source_dir) = self.source_dir.clone() else {
-            self.preview = None;
-            self.preview_list = None;
-            return;
-        };
-
-        let scan_key = PreviewScanKey {
-            source: source_dir,
-            recursive: self.options.output.recursive,
-            subfolder: self.options.output.subfolder.trim().to_string(),
         };
 
         let scan_key_matches = self
@@ -62,33 +52,26 @@ impl PhotoPressApp {
             .as_ref()
             .is_some_and(|list| list.scan_key == scan_key);
         if !scan_key_matches {
-            self.preview = None;
-            self.pending_preview = None;
-            self.preview_error = None;
-            self.preview_generation = self.preview_generation.wrapping_add(1);
-            let jobs = match AppController::collect_jobs(&scan_key.source, &self.options) {
-                Ok(jobs) => jobs.into_iter().map(|job| job.input).collect::<Vec<_>>(),
-                Err(error) => {
-                    self.preview_list = Some(PreviewList {
-                        scan_key,
-                        jobs: Vec::new(),
-                        index: 0,
-                        error: Some(error),
-                        load_failed: true,
-                        failed: Vec::new(),
-                    });
-                    return;
-                }
-            };
-            let failed = vec![false; jobs.len()];
-            self.preview_list = Some(PreviewList {
-                scan_key,
-                jobs,
-                index: 0,
-                error: None,
-                load_failed: false,
-                failed,
-            });
+            if self.pending_preview_scan.as_ref() != Some(&scan_key) {
+                self.preview = None;
+                self.preview_list = None;
+                self.pending_preview = None;
+                self.preview_error = None;
+                self.thumbnails.list_key = None;
+                self.thumbnails.states.clear();
+                self.thumbnail_worker.cancel();
+                self.thumbnails.generation = self.thumbnails.generation.wrapping_add(1);
+                self.preview_generation = self.preview_generation.wrapping_add(1);
+                self.preview_scan_generation = self.preview_scan_generation.wrapping_add(1);
+                self.pending_preview_scan = Some(scan_key.clone());
+                self.preview_scan_worker.send(FolderScanRequest {
+                    generation: self.preview_scan_generation,
+                    scan_key,
+                    options: self.options.clone(),
+                    favorites: self.favorites.clone(),
+                });
+            }
+            return;
         }
 
         let active_watermark = self.active_watermark();
@@ -101,7 +84,9 @@ impl PhotoPressApp {
             return;
         };
         if list.jobs.is_empty() {
-            list.error = Some("No JPG files found to preview.".to_string());
+            if list.error.is_none() {
+                list.error = Some("No JPG files found to preview.".to_string());
+            }
             list.load_failed = true;
             self.preview = None;
             return;
@@ -125,49 +110,88 @@ impl PhotoPressApp {
         let needs_reload = self.preview.as_ref().is_none_or(|preview| {
             preview.path != target || preview.base_exif_mode != self.options.output.exif_mode
         });
-
-        if !needs_reload {
-            let render_changed = self.preview.as_ref().is_some_and(|preview| {
-                preview.options != self.options || preview.watermark_path != watermark_path
-            });
-            if render_changed {
-                let Some(preview) = self.preview.as_mut() else {
-                    return;
-                };
-                let rendered = compose_preview(
-                    &preview.base,
-                    preview.original_width,
-                    preview.original_height,
-                    watermark_image.as_deref(),
-                    &self.options,
-                );
-                preview.estimated_bytes = estimate_jpeg_size(
-                    &rendered,
-                    &self.options,
-                    preview.original_width,
-                    preview.original_height,
-                );
-                preview.texture = texture_from_rgba(ctx, "preview", &rendered);
-                preview.options = self.options.clone();
-                preview.watermark_path = watermark_path;
-            }
+        let render_changed = self.preview.as_ref().is_some_and(|preview| {
+            preview.options != self.options || preview.watermark_path != watermark_path
+        });
+        if !needs_reload && !render_changed {
             return;
         }
 
-        // Decode in a background thread; the UI shows the thumbnail meanwhile.
+        // Decode, render and estimate on a background thread; the UI shows the
+        // thumbnail meanwhile.
         if list.load_failed {
             return;
         }
-        let request_key = (target.clone(), self.options.output.exif_mode);
+        let request_key = PreviewRequestKey {
+            path: target.clone(),
+            exif_mode: self.options.output.exif_mode,
+            options: self.options.clone(),
+            watermark_path: watermark_path.clone(),
+        };
         if self.pending_preview.as_ref() == Some(&request_key) {
             return;
         }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
         self.pending_preview = Some(request_key);
         self.preview_worker.send(PreviewRequest {
             generation: self.preview_generation,
             path: target,
             exif_mode: self.options.output.exif_mode,
+            options: self.options.clone(),
+            watermark_image,
+            watermark_path,
         });
+    }
+
+    pub(crate) fn drain_preview_scan_results(&mut self) {
+        while let Ok(result) = self.preview_scan_worker.try_recv() {
+            if result.generation != self.preview_scan_generation {
+                continue;
+            }
+            if self.pending_preview_scan.as_ref() != Some(&result.scan_key) {
+                continue;
+            }
+            self.pending_preview_scan = None;
+            if self.current_scan_key().as_ref() != Some(&result.scan_key) {
+                continue;
+            }
+            let scan_key = result.scan_key;
+            self.preview_list = Some(match result.result {
+                Ok(output) => {
+                    let failed = vec![false; output.jobs.len()];
+                    PreviewList {
+                        scan_key,
+                        jobs: output.jobs,
+                        index: 0,
+                        error: None,
+                        load_failed: false,
+                        failed,
+                        favorite_flags: Arc::new(output.favorite_flags),
+                    }
+                }
+                Err(error) => PreviewList {
+                    scan_key,
+                    jobs: Vec::new(),
+                    index: 0,
+                    error: Some(error),
+                    load_failed: true,
+                    failed: Vec::new(),
+                    favorite_flags: Arc::new(Vec::new()),
+                },
+            });
+        }
+    }
+
+    fn current_scan_key(&self) -> Option<PreviewScanKey> {
+        if validate_subfolder(&self.options.output.subfolder).is_err() {
+            return None;
+        }
+        let source = self.source_dir.clone()?;
+        Some(PreviewScanKey {
+            source,
+            recursive: self.options.output.recursive,
+            subfolder: self.options.output.subfolder.trim().to_string(),
+        })
     }
 
     pub(crate) fn drain_preview_results(&mut self, ctx: &egui::Context) {
@@ -175,9 +199,7 @@ impl PhotoPressApp {
             if result.generation != self.preview_generation {
                 continue;
             }
-            if self.pending_preview.as_ref() == Some(&(result.path.clone(), result.exif_mode)) {
-                self.pending_preview = None;
-            }
+            self.pending_preview = None;
             let current = self.preview_list.as_ref().and_then(|list| {
                 list.jobs
                     .get(list.index)
@@ -189,40 +211,37 @@ impl PhotoPressApp {
             if result.path != current_path || result.exif_mode != self.options.output.exif_mode {
                 continue;
             }
+            let current_watermark_path = self.active_watermark().map(|(_, path)| path);
+            if result.options != self.options || result.watermark_path != current_watermark_path {
+                continue;
+            }
 
             match result.result {
-                Ok(decoded) => {
-                    let active_watermark = self.active_watermark();
-                    let watermark_image = active_watermark
+                Ok(rendered) => {
+                    let (zoom, pan) = self
+                        .preview
                         .as_ref()
-                        .map(|(image, _)| Arc::clone(image));
-                    let watermark_path = active_watermark.map(|(_, path)| path);
-                    let rendered = compose_preview(
-                        &decoded.base,
-                        decoded.original_width,
-                        decoded.original_height,
-                        watermark_image.as_deref(),
-                        &self.options,
-                    );
-                    let estimated_bytes = estimate_jpeg_size(
-                        &rendered,
-                        &self.options,
-                        decoded.original_width,
-                        decoded.original_height,
-                    );
-                    let texture = texture_from_rgba(ctx, "preview", &rendered);
+                        .filter(|preview| {
+                            preview.path == result.path
+                                && preview.base_exif_mode == result.exif_mode
+                        })
+                        .map_or((1.0, egui::Vec2::ZERO), |preview| {
+                            (preview.zoom, preview.pan)
+                        });
+                    let texture =
+                        ctx.load_texture("preview", rendered.color, egui::TextureOptions::LINEAR);
                     self.preview = Some(Preview {
                         path: result.path,
-                        base: decoded.base,
-                        original_width: decoded.original_width,
-                        original_height: decoded.original_height,
+                        original_width: rendered.original_width,
+                        original_height: rendered.original_height,
+                        original_bytes: rendered.original_bytes,
                         base_exif_mode: result.exif_mode,
-                        options: self.options.clone(),
-                        watermark_path,
-                        estimated_bytes,
+                        options: result.options,
+                        watermark_path: result.watermark_path,
+                        estimated_bytes: rendered.estimated_bytes,
                         texture,
-                        zoom: 1.0,
-                        pan: egui::Vec2::ZERO,
+                        zoom,
+                        pan,
                     });
                     self.preview_error = None;
                     if let Some(list) = self.preview_list.as_mut() {
@@ -276,7 +295,7 @@ impl PhotoPressApp {
         }
         let preview = self.current_preview()?;
         let estimated = preview.estimated_bytes?;
-        let original_size = std::fs::metadata(&preview.path).ok()?.len();
+        let original_size = preview.original_bytes?;
         if estimated == 0 || original_size == 0 {
             return None;
         }
@@ -284,7 +303,13 @@ impl PhotoPressApp {
     }
 
     pub(crate) fn drain_thumbnails(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.thumbnail_worker.try_recv() {
+        const MAX_THUMBNAILS_PER_FRAME: usize = 8;
+        let mut processed = 0;
+        while processed < MAX_THUMBNAILS_PER_FRAME {
+            let Ok(result) = self.thumbnail_worker.try_recv() else {
+                break;
+            };
+            processed += 1;
             if result.generation != self.thumbnails.generation {
                 continue;
             }
@@ -292,11 +317,7 @@ impl PhotoPressApp {
                 continue;
             };
             match result.image {
-                Ok(raw) => {
-                    let color = egui::ColorImage::from_rgba_unmultiplied(
-                        [THUMB_EDGE as usize, THUMB_EDGE as usize],
-                        &raw,
-                    );
+                Ok(color) => {
                     let texture = ctx.load_texture(
                         format!("thumb-{}", result.index),
                         color,
@@ -306,6 +327,9 @@ impl PhotoPressApp {
                 }
                 Err(_) => *state = ThumbState::Failed,
             }
+        }
+        if processed == MAX_THUMBNAILS_PER_FRAME {
+            ctx.request_repaint();
         }
     }
 
@@ -322,18 +346,6 @@ impl PhotoPressApp {
         ctx.request_repaint();
     }
 
-    fn favorite_flags(&self, len: usize) -> Vec<bool> {
-        self.preview_list.as_ref().map_or_else(Vec::new, |list| {
-            (0..len)
-                .map(|index| {
-                    list.jobs.get(index).is_some_and(|path| {
-                        self.favorites.is_favorite(&list.scan_key.source, path)
-                    })
-                })
-                .collect()
-        })
-    }
-
     fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
         let ctx = ui.ctx().clone();
         let mut clicked = None;
@@ -347,122 +359,161 @@ impl PhotoPressApp {
             self.thumbnails.last_centered = None;
             self.thumbnails.last_scroll_offset = None;
         }
-        let favorite_flags = self.favorite_flags(len);
-        let shown_indices =
-            visible_thumbnail_indices(len, &favorite_flags, current, favorites_only);
+        let favorite_flags = self
+            .preview_list
+            .as_ref()
+            .map(|list| Arc::clone(&list.favorite_flags))
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let filtered_indices = favorites_only
+            .then(|| visible_thumbnail_indices(len, favorite_flags.as_slice(), current, true));
+        let total = filtered_indices.as_ref().map_or(len, Vec::len);
+        let current_pos = if favorites_only {
+            filtered_indices
+                .as_ref()
+                .and_then(|indices| indices.iter().position(|&index| index == current))
+        } else {
+            (current < len).then_some(current)
+        };
 
         let output = egui::ScrollArea::horizontal()
             .id_salt(("thumbnail-strip", generation))
             .max_height(THUMB_STRIP_HEIGHT)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = THUMB_GAP;
-                ui.horizontal(|ui| {
-                    let mut current_rect = None;
-                    for index in shown_indices.iter().copied() {
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
-                            egui::Sense::click(),
-                        );
-                        let marker_hit = egui::Rect::from_min_max(
-                            egui::pos2(
-                                rect.max.x - FAVORITE_MARKER_SIZE,
-                                rect.max.y - FAVORITE_MARKER_SIZE,
-                            ),
-                            rect.max,
-                        );
-                        if ui.is_rect_visible(rect) {
-                            visible_items.push((index, rect.center().x));
-                        }
+            .show_viewport(ui, |ui, viewport| {
+                let origin = ui.cursor().min;
+                let total_width = if total == 0 {
+                    0.0
+                } else {
+                    total as f32 * THUMB_STRIDE - THUMB_GAP
+                };
+                ui.allocate_space(egui::vec2(total_width, THUMB_DISPLAY));
 
-                        let painter = ui.painter();
-                        let favorite = favorite_flags.get(index).copied().unwrap_or(false);
-                        let pointer_pos = response.hover_pos();
-                        let marker_hovered =
-                            pointer_pos.is_some_and(|pos| marker_hit.contains(pos));
+                if let Some(pos) = current_pos
+                    && self.thumbnails.last_centered != Some(current)
+                {
+                    let rect = egui::Rect::from_min_size(
+                        origin + egui::vec2(pos as f32 * THUMB_STRIDE, 0.0),
+                        egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
+                    );
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                    self.thumbnails.last_centered = Some(current);
+                }
 
-                        painter.rect_filled(rect, egui::CornerRadius::ZERO, COLOR_SURFACE_DARK);
-                        if let Some(ThumbState::Ready(texture)) = self.thumbnails.states.get(index)
-                        {
-                            painter.image(
-                                texture.id(),
-                                rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                Color32::WHITE,
+                let range = visible_thumbnail_range(viewport, total, THUMB_STRIDE);
+                if range.is_empty() {
+                    return;
+                }
+                let visible_rect = egui::Rect::from_min_size(
+                    origin + egui::vec2(range.start as f32 * THUMB_STRIDE, 0.0),
+                    egui::vec2(
+                        (range.end - range.start) as f32 * THUMB_STRIDE - THUMB_GAP,
+                        THUMB_DISPLAY,
+                    ),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(visible_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = THUMB_GAP;
+                        for pos in range {
+                            let index = filtered_indices
+                                .as_ref()
+                                .map_or(pos, |indices| indices[pos]);
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
+                                egui::Sense::click(),
                             );
-                        }
-                        if filter_favorites && !favorite {
-                            painter.rect_filled(
+                            let marker_hit = egui::Rect::from_min_max(
+                                egui::pos2(
+                                    rect.max.x - FAVORITE_MARKER_SIZE,
+                                    rect.max.y - FAVORITE_MARKER_SIZE,
+                                ),
+                                rect.max,
+                            );
+                            if ui.is_rect_visible(rect) {
+                                visible_items.push((index, rect.center().x));
+                            }
+
+                            let painter = ui.painter();
+                            let favorite = favorite_flags.get(index).copied().unwrap_or(false);
+                            let pointer_pos = response.hover_pos();
+                            let marker_hovered =
+                                pointer_pos.is_some_and(|pos| marker_hit.contains(pos));
+
+                            painter.rect_filled(rect, egui::CornerRadius::ZERO, COLOR_SURFACE_DARK);
+                            if let Some(ThumbState::Ready(texture)) =
+                                self.thumbnails.states.get(index)
+                            {
+                                painter.image(
+                                    texture.id(),
+                                    rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                            }
+                            if filter_favorites && !favorite {
+                                painter.rect_filled(
+                                    rect,
+                                    egui::CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                                );
+                            }
+
+                            let is_current = index == current;
+                            let thumb_hovered = pointer_pos.is_some_and(|pos| rect.contains(pos));
+                            let (stroke_color, stroke_width) = if is_current {
+                                (COLOR_ACCENT, 2.0)
+                            } else if thumb_hovered {
+                                (COLOR_LABEL, 1.0)
+                            } else {
+                                (COLOR_BORDER, 1.0)
+                            };
+                            painter.rect_stroke(
                                 rect,
                                 egui::CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                                egui::Stroke::new(stroke_width, stroke_color),
+                                egui::StrokeKind::Inside,
                             );
-                        }
 
-                        let is_current = index == current;
-                        let thumb_hovered =
-                            pointer_pos.is_some_and(|pos| rect.contains(pos));
-                        let (stroke_color, stroke_width) = if is_current {
-                            (COLOR_ACCENT, 2.0)
-                        } else if thumb_hovered {
-                            (COLOR_LABEL, 1.0)
-                        } else {
-                            (COLOR_BORDER, 1.0)
-                        };
-                        painter.rect_stroke(
-                            rect,
-                            egui::CornerRadius::ZERO,
-                            egui::Stroke::new(stroke_width, stroke_color),
-                            egui::StrokeKind::Inside,
-                        );
+                            let marker_points = [
+                                egui::pos2(rect.max.x - FAVORITE_MARKER_SIZE, rect.max.y),
+                                rect.max,
+                                egui::pos2(rect.max.x, rect.max.y - FAVORITE_MARKER_SIZE),
+                            ];
+                            if favorite {
+                                painter.add(egui::Shape::convex_polygon(
+                                    marker_points.to_vec(),
+                                    COLOR_ACCENT,
+                                    egui::Stroke::NONE,
+                                ));
+                            } else if marker_hovered {
+                                painter.add(egui::Shape::convex_polygon(
+                                    marker_points.to_vec(),
+                                    Color32::TRANSPARENT,
+                                    egui::Stroke::new(1.0, COLOR_LABEL),
+                                ));
+                            }
 
-                        let marker_points = vec![
-                            egui::pos2(rect.max.x - FAVORITE_MARKER_SIZE, rect.max.y),
-                            rect.max,
-                            egui::pos2(rect.max.x, rect.max.y - FAVORITE_MARKER_SIZE),
-                        ];
-                        if favorite {
-                            painter.add(egui::Shape::convex_polygon(
-                                marker_points,
-                                COLOR_ACCENT,
-                                egui::Stroke::NONE,
-                            ));
-                        } else if marker_hovered {
-                            painter.add(egui::Shape::convex_polygon(
-                                marker_points,
-                                Color32::TRANSPARENT,
-                                egui::Stroke::new(1.0, COLOR_LABEL),
-                            ));
-                        }
-
-                        if marker_hovered {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if response.clicked() {
-                            if response
-                                .interact_pointer_pos()
-                                .is_some_and(|pos| marker_hit.contains(pos))
-                            {
-                                favorite_toggled = Some(index);
-                            } else {
-                                clicked = Some(index);
+                            if marker_hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if response.clicked() {
+                                if response
+                                    .interact_pointer_pos()
+                                    .is_some_and(|pos| marker_hit.contains(pos))
+                                {
+                                    favorite_toggled = Some(index);
+                                } else {
+                                    clicked = Some(index);
+                                }
                             }
                         }
-                        if is_current {
-                            current_rect = Some(rect);
-                        }
-                    }
-
-                    if self.thumbnails.last_centered != Some(current)
-                        && let Some(rect) = current_rect
-                    {
-                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                        self.thumbnails.last_centered = Some(current);
-                    }
-                });
+                    },
+                );
             });
 
         let offset_x = output.state.unclamped_offset().x;
@@ -572,14 +623,10 @@ impl PhotoPressApp {
         if len == 0 || delta == 0 {
             return;
         }
-        let favorites: Vec<bool> = list
-            .jobs
-            .iter()
-            .map(|path| self.favorites.is_favorite(&list.scan_key.source, path))
-            .collect();
+        let favorites = Arc::clone(&list.favorite_flags);
         let mut target = list.index.min(len - 1);
         for _ in 0..delta.unsigned_abs() {
-            let Some(next) = next_favorite_index(&favorites, target, delta) else {
+            let Some(next) = next_favorite_index(favorites.as_slice(), target, delta) else {
                 return;
             };
             target = next;
@@ -612,6 +659,12 @@ impl PhotoPressApp {
             return;
         };
         let marked = self.favorites.toggle(&root, &path);
+        if let Some(list) = self.preview_list.as_mut() {
+            let flags = Arc::make_mut(&mut list.favorite_flags);
+            if let Some(flag) = flags.get_mut(index) {
+                *flag = marked;
+            }
+        }
         self.favorites.save();
         if marked {
             self.set_filter_favorites(true);
@@ -638,7 +691,11 @@ impl PhotoPressApp {
                 if let Some((index, len)) = nav {
                     let favorites_only = ui.input(|input| input.modifiers.command);
                     let counter = if favorites_only {
-                        favorite_counter(index, &self.favorite_flags(len))
+                        let favorites = self
+                            .preview_list
+                            .as_ref()
+                            .map_or(&[][..], |list| list.favorite_flags.as_slice());
+                        favorite_counter(index, favorites)
                     } else {
                         format!("{} / {}", index + 1, len)
                     };
@@ -814,6 +871,8 @@ impl PhotoPressApp {
                     .and_then(|list| list.error.as_deref())
                 {
                     ui.colored_label(COLOR_ERROR, error);
+                } else if self.pending_preview_scan.is_some() {
+                    ui.label(muted("Scanning folder…"));
                 } else {
                     ui.label(
                         RichText::new("Choose a folder and a watermark image to see a preview.")
@@ -876,6 +935,25 @@ fn zoom_preview_around(
     let anchored = anchor_offset - (anchor_offset - *pan) * ratio;
     *zoom = new_zoom;
     *pan = clamp_preview_pan(anchored, viewport_rect.size(), fitted_size * new_zoom);
+}
+
+/// Range of thumbnail positions intersecting `viewport` (content-relative),
+/// with a one-item margin on each side so partially visible items are included.
+fn visible_thumbnail_range(
+    viewport: egui::Rect,
+    total: usize,
+    stride: f32,
+) -> std::ops::Range<usize> {
+    if total == 0 || stride <= 0.0 {
+        return 0..0;
+    }
+    let start = ((viewport.min.x / stride).floor().max(0.0) as usize)
+        .saturating_sub(1)
+        .min(total);
+    let end = (((viewport.max.x / stride).ceil().max(0.0) as usize) + 1)
+        .saturating_add(1)
+        .min(total);
+    start..end.max(start)
 }
 
 /// Orders visible items from the viewport center outwards.
@@ -946,7 +1024,8 @@ mod tests {
     use super::{
         ThumbProgress, arrow_navigation_delta, auto_prefetch_plan, clamp_preview_pan,
         favorite_counter, favorite_toggle_pressed, next_favorite_index, order_center_out,
-        scroll_preview_pan, space_reset_pressed, visible_thumbnail_indices, zoom_preview_around,
+        scroll_preview_pan, space_reset_pressed, visible_thumbnail_indices,
+        visible_thumbnail_range, zoom_preview_around,
     };
 
     fn approx(a: f32, b: f32) -> bool {
@@ -993,6 +1072,17 @@ mod tests {
             egui::vec2(1600.0, 1200.0),
         );
         assert_eq!(zoomed, egui::vec2(400.0, -300.0));
+    }
+
+    #[test]
+    fn visible_thumbnail_range_limits_work_to_the_viewport() {
+        let viewport = egui::Rect::from_min_max(egui::pos2(360.0, 0.0), egui::pos2(720.0, 38.0));
+        // Stride 36: positions 10 covers 360..396 and 19 covers 684..720, plus
+        // the one-item margin on each side.
+        assert_eq!(visible_thumbnail_range(viewport, 100, 36.0), 9..22);
+        assert_eq!(visible_thumbnail_range(viewport, 10, 36.0), 9..10);
+        assert_eq!(visible_thumbnail_range(viewport, 0, 36.0), 0..0);
+        assert!(visible_thumbnail_range(egui::Rect::NOTHING, 100, 36.0).is_empty());
     }
 
     #[test]
@@ -1279,9 +1369,7 @@ fn visible_thumbnail_indices(
 ) -> Vec<usize> {
     (0..len)
         .filter(|&index| {
-            !favorites_only
-                || index == current
-                || favorites.get(index).copied().unwrap_or(false)
+            !favorites_only || index == current || favorites.get(index).copied().unwrap_or(false)
         })
         .collect()
 }

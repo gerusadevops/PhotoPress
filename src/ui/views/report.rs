@@ -27,6 +27,10 @@ impl PhotoPressApp {
                 report.failed
             ));
         }
+        match report.gpu.as_deref() {
+            Some(gpu) => ui.label(format!("GPU acceleration: {gpu}")),
+            None => ui.label("GPU acceleration: CPU fallback"),
+        };
         if !report.errors.is_empty() {
             egui::CollapsingHeader::new(format!("Errors ({})", report.errors.len())).show(
                 ui,

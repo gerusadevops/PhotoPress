@@ -3,9 +3,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::domain::options::{Naming, Options, validate_subfolder};
+use crate::domain::options::{Naming, Options, OutputFormat, validate_subfolder};
 use crate::domain::plan::Job;
-use crate::infra::favorites::Favorites;
+use crate::infra::favorites::{Favorites, FolderFavorites};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FolderStats {
@@ -27,21 +27,35 @@ pub fn is_jpeg(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
 }
 
-pub fn output_file_name(file_name: &OsStr, naming: Naming) -> OsString {
+pub fn output_file_name(file_name: &OsStr, naming: Naming, format: OutputFormat) -> OsString {
+    let path = Path::new(file_name);
+    let stem = path.file_stem().unwrap_or(file_name);
+    let extension = match format {
+        // Keep `.jpeg`/`.JPG` as found in the source for JPEG exports.
+        OutputFormat::Jpeg => path
+            .extension()
+            .unwrap_or(OsStr::new(OutputFormat::Jpeg.extension()))
+            .to_os_string(),
+        format => OsString::from(format.extension()),
+    };
     match naming {
-        Naming::Same => file_name.to_os_string(),
+        Naming::Same => {
+            let mut name = stem.to_os_string();
+            name.push(".");
+            name.push(&extension);
+            name
+        }
         Naming::Suffix => {
-            let path = Path::new(file_name);
-            let stem = path.file_stem().unwrap_or(file_name);
-            let ext = path.extension().unwrap_or(OsStr::new("jpg"));
             let mut name = stem.to_os_string();
             name.push("_wm.");
-            name.push(ext);
+            name.push(&extension);
             name
         }
         Naming::Prefix => {
             let mut name = OsString::from("wm_");
-            name.push(file_name);
+            name.push(stem);
+            name.push(".");
+            name.push(&extension);
             name
         }
     }
@@ -57,8 +71,16 @@ pub fn collect_jobs(
     favorites: Option<&Favorites>,
 ) -> io::Result<Vec<Job>> {
     let out_root = source.join(options.output.subfolder.trim());
+    let favorites = favorites.map(|favorites| favorites.for_folder(source));
     let mut jobs = Vec::new();
-    walk(source, source, &out_root, options, favorites, &mut jobs)?;
+    walk(
+        source,
+        source,
+        &out_root,
+        options,
+        favorites.as_ref(),
+        &mut jobs,
+    )?;
     jobs.sort_by(|a, b| a.input.cmp(&b.input));
     Ok(jobs)
 }
@@ -93,7 +115,7 @@ fn walk(
     dir: &Path,
     out_root: &Path,
     options: &Options,
-    favorites: Option<&Favorites>,
+    favorites: Option<&FolderFavorites<'_>>,
     jobs: &mut Vec<Job>,
 ) -> io::Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
@@ -111,7 +133,7 @@ fn walk(
                 walk(root, &path, out_root, options, favorites, jobs)?;
             }
         } else if file_type.is_file() && is_jpeg(&path) {
-            if favorites.is_some_and(|favorites| !favorites.is_favorite(root, &path)) {
+            if favorites.is_some_and(|favorites| !favorites.contains(&path)) {
                 continue;
             }
             let relative = match path.strip_prefix(root) {
@@ -120,9 +142,11 @@ fn walk(
             };
             let file_name = relative.file_name().unwrap_or(OsStr::new(""));
             let relative_dir = relative.parent().unwrap_or(Path::new(""));
-            let output = out_root
-                .join(relative_dir)
-                .join(output_file_name(file_name, options.output.naming));
+            let output = out_root.join(relative_dir).join(output_file_name(
+                file_name,
+                options.output.naming,
+                options.compression.format,
+            ));
             jobs.push(Job {
                 input: path,
                 output,
@@ -251,16 +275,32 @@ mod tests {
     #[test]
     fn output_names_follow_the_selected_strategy() {
         assert_eq!(
-            output_file_name(OsStr::new("photo.jpg"), Naming::Same),
+            output_file_name(OsStr::new("photo.jpg"), Naming::Same, OutputFormat::Jpeg),
             OsString::from("photo.jpg")
         );
         assert_eq!(
-            output_file_name(OsStr::new("photo.jpeg"), Naming::Suffix),
+            output_file_name(OsStr::new("photo.jpeg"), Naming::Suffix, OutputFormat::Jpeg),
             OsString::from("photo_wm.jpeg")
         );
         assert_eq!(
-            output_file_name(OsStr::new("photo.jpg"), Naming::Prefix),
+            output_file_name(OsStr::new("photo.jpg"), Naming::Prefix, OutputFormat::Jpeg),
             OsString::from("wm_photo.jpg")
+        );
+    }
+
+    #[test]
+    fn output_names_use_the_exported_format_extension() {
+        assert_eq!(
+            output_file_name(OsStr::new("photo.JPG"), Naming::Same, OutputFormat::Png),
+            OsString::from("photo.png")
+        );
+        assert_eq!(
+            output_file_name(OsStr::new("photo.jpeg"), Naming::Suffix, OutputFormat::Heif),
+            OsString::from("photo_wm.heic")
+        );
+        assert_eq!(
+            output_file_name(OsStr::new("photo.jpg"), Naming::Prefix, OutputFormat::Png),
+            OsString::from("wm_photo.png")
         );
     }
 

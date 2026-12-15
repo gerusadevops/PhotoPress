@@ -6,6 +6,7 @@ use crate::ui::format::format_bytes;
 use crate::ui::state::Notice;
 use crate::ui::theme::{COLOR_ERROR, COLOR_WARNING, ICON_FOLDER};
 use crate::ui::widgets::{muted, section_icon_cell, section_title};
+use crate::ui::workers::FolderStatsRequest;
 
 impl PhotoPressApp {
     pub(crate) fn choose_folder(&mut self) {
@@ -27,14 +28,33 @@ impl PhotoPressApp {
     }
 
     pub(crate) fn refresh_count(&mut self) {
-        self.folder_stats = match &self.source_dir {
-            None => None,
-            Some(dir) => Some(AppController::folder_stats(
-                dir,
-                &self.options,
-                &self.favorites,
-            )),
-        };
+        self.stats_generation = self.stats_generation.wrapping_add(1);
+        match &self.source_dir {
+            None => {
+                self.stats_pending = false;
+                self.folder_stats = None;
+            }
+            Some(dir) => {
+                self.stats_pending = true;
+                self.folder_stats = None;
+                self.stats_worker.send(FolderStatsRequest {
+                    generation: self.stats_generation,
+                    source: dir.clone(),
+                    options: self.options.clone(),
+                    favorites: self.favorites.clone(),
+                });
+            }
+        }
+    }
+
+    pub(crate) fn drain_stats_results(&mut self) {
+        while let Ok(result) = self.stats_worker.try_recv() {
+            if result.generation != self.stats_generation {
+                continue;
+            }
+            self.stats_pending = false;
+            self.folder_stats = Some(result.result);
+        }
     }
 
     pub(crate) fn source_section(&mut self, ui: &mut egui::Ui) {
@@ -58,7 +78,7 @@ impl PhotoPressApp {
                 }
             });
             ui.horizontal(|ui| {
-                let installed = AppController::is_context_menu_installed();
+                let installed = self.context_menu_installed;
                 let label = if installed {
                     "Remove from folder menu"
                 } else {
@@ -76,6 +96,7 @@ impl PhotoPressApp {
                     };
                     match result {
                         Ok(()) => {
+                            self.context_menu_installed = !installed;
                             self.notice = Some(Notice::success(if installed {
                                 "Removed from the folder menu."
                             } else {
@@ -117,6 +138,9 @@ impl PhotoPressApp {
                 }
                 Some(Err(error)) => {
                     ui.colored_label(COLOR_ERROR, error);
+                }
+                None if self.stats_pending => {
+                    ui.label(muted("Scanning folder…"));
                 }
                 None => {}
             }
