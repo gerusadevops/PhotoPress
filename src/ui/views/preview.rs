@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
@@ -15,6 +16,7 @@ use crate::ui::workers::{PreviewRequest, ThumbnailRequest};
 const THUMB_DISPLAY: f32 = 32.0;
 const THUMB_GAP: f32 = 4.0;
 const THUMB_STRIP_HEIGHT: f32 = 44.0;
+const THUMB_IDLE_DELAY: Duration = Duration::from_millis(100);
 
 impl PhotoPressApp {
     pub(crate) fn update_preview(&mut self, ctx: &egui::Context) {
@@ -85,10 +87,14 @@ impl PhotoPressApp {
             return;
         }
         if self.thumbnails.list_key.as_ref() != Some(&list.scan_key) {
+            self.thumbnail_worker.cancel();
             self.thumbnails.generation = self.thumbnails.generation.wrapping_add(1);
             self.thumbnails.list_key = Some(list.scan_key.clone());
             self.thumbnails.states = (0..list.jobs.len()).map(|_| ThumbState::Pending).collect();
             self.thumbnails.last_centered = None;
+            self.thumbnails.last_scroll_offset = None;
+            self.thumbnails.last_scroll_at = None;
+            self.thumbnails.immediate_load = true;
         }
         if list.index >= list.jobs.len() {
             list.index = 0;
@@ -296,28 +302,11 @@ impl PhotoPressApp {
     fn thumbnail_strip(&mut self, ui: &mut egui::Ui, current: usize, len: usize) {
         let ctx = ui.ctx().clone();
         let mut clicked = None;
+        let mut visible_items: Vec<(usize, f32)> = Vec::new();
+        let generation = self.thumbnails.generation;
 
-        // Ask for the current photo's thumbnail first (used as preview placeholder).
-        if matches!(
-            self.thumbnails.states.get(current),
-            Some(ThumbState::Pending)
-        ) && let Some(path) = self
-            .preview_list
-            .as_ref()
-            .and_then(|list| list.jobs.get(current))
-        {
-            if let Some(state) = self.thumbnails.states.get_mut(current) {
-                *state = ThumbState::Loading;
-            }
-            self.thumbnail_worker.send(ThumbnailRequest {
-                generation: self.thumbnails.generation,
-                index: current,
-                path: path.clone(),
-            });
-        }
-
-        egui::ScrollArea::horizontal()
-            .id_salt("thumbnail-strip")
+        let output = egui::ScrollArea::horizontal()
+            .id_salt(("thumbnail-strip", generation))
             .max_height(THUMB_STRIP_HEIGHT)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -329,25 +318,8 @@ impl PhotoPressApp {
                             egui::vec2(THUMB_DISPLAY, THUMB_DISPLAY),
                             egui::Sense::click(),
                         );
-                        let visible = ui.is_rect_visible(rect);
-                        if visible
-                            && matches!(
-                                self.thumbnails.states.get(index),
-                                Some(ThumbState::Pending)
-                            )
-                            && let Some(path) = self
-                                .preview_list
-                                .as_ref()
-                                .and_then(|list| list.jobs.get(index))
-                        {
-                            if let Some(state) = self.thumbnails.states.get_mut(index) {
-                                *state = ThumbState::Loading;
-                            }
-                            self.thumbnail_worker.send(ThumbnailRequest {
-                                generation: self.thumbnails.generation,
-                                index,
-                                path: path.clone(),
-                            });
+                        if ui.is_rect_visible(rect) {
+                            visible_items.push((index, rect.center().x));
                         }
 
                         let painter = ui.painter();
@@ -397,8 +369,70 @@ impl PhotoPressApp {
                 });
             });
 
+        let offset_x = output.state.unclamped_offset().x;
+        let moved = self
+            .thumbnails
+            .last_scroll_offset
+            .is_some_and(|previous| (previous - offset_x).abs() > 0.01);
+        self.thumbnails.last_scroll_offset = Some(offset_x);
+
+        if moved {
+            self.thumbnails.last_scroll_at = Some(Instant::now());
+            self.thumbnails.immediate_load = false;
+            self.cancel_thumbnail_loads();
+        }
+
+        let idle = self
+            .thumbnails
+            .last_scroll_at
+            .is_none_or(|last| last.elapsed() >= THUMB_IDLE_DELAY);
+        if !moved && (self.thumbnails.immediate_load || idle) {
+            self.thumbnails.immediate_load = false;
+            let viewport_center_x = output.inner_rect.center().x;
+            order_center_out(&mut visible_items, viewport_center_x);
+            self.request_thumbnails(&visible_items);
+        } else if let Some(last) = self.thumbnails.last_scroll_at {
+            let elapsed = last.elapsed();
+            if elapsed < THUMB_IDLE_DELAY {
+                ctx.request_repaint_after(THUMB_IDLE_DELAY - elapsed);
+            }
+        }
+
         if let Some(index) = clicked {
             self.select_preview(&ctx, index);
+        }
+    }
+
+    fn request_thumbnails(&mut self, ordered: &[(usize, f32)]) {
+        for &(index, _) in ordered {
+            if !matches!(self.thumbnails.states.get(index), Some(ThumbState::Pending)) {
+                continue;
+            }
+            let Some(path) = self
+                .preview_list
+                .as_ref()
+                .and_then(|list| list.jobs.get(index))
+                .cloned()
+            else {
+                continue;
+            };
+            if let Some(state) = self.thumbnails.states.get_mut(index) {
+                *state = ThumbState::Loading;
+            }
+            self.thumbnail_worker.send(ThumbnailRequest {
+                generation: self.thumbnails.generation,
+                index,
+                path,
+            });
+        }
+    }
+
+    fn cancel_thumbnail_loads(&mut self) {
+        self.thumbnail_worker.cancel();
+        for state in &mut self.thumbnails.states {
+            if matches!(state, ThumbState::Loading) {
+                *state = ThumbState::Pending;
+            }
         }
     }
 
@@ -514,5 +548,28 @@ impl PhotoPressApp {
                     ui.label(RichText::new(text).weak());
                 }
             });
+    }
+}
+
+/// Orders visible items from the viewport center outwards.
+fn order_center_out(visible: &mut [(usize, f32)], viewport_center_x: f32) {
+    visible.sort_by(|a, b| {
+        (a.1 - viewport_center_x)
+            .abs()
+            .total_cmp(&(b.1 - viewport_center_x).abs())
+            .then(a.0.cmp(&b.0))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_center_out;
+
+    #[test]
+    fn center_out_order_loads_center_items_first() {
+        let mut items = [(0, 10.0), (1, 50.0), (2, 90.0), (3, 130.0), (4, 170.0)];
+        order_center_out(&mut items, 100.0);
+        let order: Vec<usize> = items.iter().map(|(index, _)| *index).collect();
+        assert_eq!(order, vec![2, 3, 1, 4, 0]);
     }
 }

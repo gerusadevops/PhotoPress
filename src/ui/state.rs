@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
 use eframe::egui::TextureHandle;
 use image::DynamicImage;
@@ -87,6 +88,12 @@ pub struct Thumbnails {
     pub list_key: Option<PreviewScanKey>,
     pub states: Vec<ThumbState>,
     pub last_centered: Option<usize>,
+    /// Horizontal scroll offset observed on the previous frame.
+    pub last_scroll_offset: Option<f32>,
+    /// When the thumbnail strip last moved.
+    pub last_scroll_at: Option<Instant>,
+    /// Load visible thumbnails without waiting for the idle delay (first open).
+    pub immediate_load: bool,
 }
 
 impl Thumbnails {
@@ -96,6 +103,9 @@ impl Thumbnails {
             list_key: None,
             states: Vec::new(),
             last_centered: None,
+            last_scroll_offset: None,
+            last_scroll_at: None,
+            immediate_load: false,
         }
     }
 }

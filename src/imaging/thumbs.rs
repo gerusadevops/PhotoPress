@@ -16,8 +16,12 @@ pub fn generate_square_thumbnail(path: &Path, edge: u32) -> Result<RgbaImage> {
     if let Some(image) = embedded_thumbnail(&bytes) {
         return Ok(square_thumbnail(&image, edge));
     }
-    let image = decode::decode_upright(&bytes, ExifMode::OrientationOnly)?;
-    Ok(square_thumbnail(&image, edge))
+    let decoded = decode::decode_upright_scaled(
+        &bytes,
+        ExifMode::OrientationOnly,
+        decode::JpegTarget::Shortest(edge.max(1)),
+    )?;
+    Ok(square_thumbnail(&decoded.image, edge))
 }
 
 pub fn square_thumbnail(image: &DynamicImage, edge: u32) -> RgbaImage {
