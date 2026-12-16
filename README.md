@@ -113,6 +113,20 @@ sudo apt-get install -y \
 
 ## Installation and building
 
+### Download a release
+
+Prebuilt binaries for macOS, Windows and Linux are published on the
+[Releases](https://github.com/gerusadevops/PixelManager/releases) page.
+Download the archive for your platform and extract `PhotoPress` (`PhotoPress.exe`
+on Windows).
+
+> The macOS binary is ad-hoc signed but not notarized, so Gatekeeper may ask for
+> confirmation the first time you open it (right-click → **Open**, or remove the
+> quarantine attribute with `xattr -d com.apple.quarantine PhotoPress`).
+> On Linux, install the runtime libraries listed in **Requirements** above.
+
+### Build from source
+
 Clone the repository and build in release mode:
 
 ```bash
@@ -129,7 +143,19 @@ You can also run it directly in development:
 cargo run --release
 ```
 
-Continuous integration automatically builds for **macOS, Windows, and Linux** on every change and publishes the binaries as GitHub Actions artifacts.
+### Publishing a release
+
+Continuous integration builds and tests for **macOS, Windows, and Linux** on
+every change. To publish a release, bump the version in `Cargo.toml`, commit,
+then create and push a version tag:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The `release` workflow tests, builds, packages and attaches the binaries to a
+new GitHub Release automatically.
 
 ## Usage
 
