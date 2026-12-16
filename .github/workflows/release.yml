@@ -39,7 +39,11 @@ jobs:
 
       - name: Install Windows HEIF dependencies
         if: runner.os == 'Windows'
+        shell: pwsh
         run: |
+          if ((Test-Path target/vcpkg) -and -not (Test-Path target/vcpkg/.vcpkg-root)) {
+            Remove-Item -Recurse -Force target/vcpkg
+          }
           cargo install cargo-vcpkg --locked
           cargo vcpkg -v build
 
