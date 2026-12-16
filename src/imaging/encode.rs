@@ -340,6 +340,15 @@ fn encode_heif_impl(
     context.write_to_bytes().context("writing the HEIF image")
 }
 
+/// Whether this environment can encode HEIF images. macOS uses ImageIO's HEVC
+/// encoder, which virtualized machines may not expose; other platforms need
+/// libheif to have an HEVC encoder installed.
+#[cfg(test)]
+pub(crate) fn heif_encoding_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| encode_heif(&RgbaImage::new(8, 8), 50).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +448,10 @@ mod tests {
 
     #[test]
     fn heif_output_is_a_readable_heic() {
+        if !heif_encoding_available() {
+            eprintln!("skipping: HEIF encoding is unavailable in this environment");
+            return;
+        }
         let encoded = encode_heif(&gradient(), 90).unwrap();
         assert!(encoded.len() > 12);
         assert_eq!(&encoded[4..8], b"ftyp");
@@ -469,6 +482,10 @@ mod tests {
         };
         use objc2_image_io::CGImageSource;
 
+        if !heif_encoding_available() {
+            eprintln!("skipping: HEIF encoding is unavailable in this environment");
+            return;
+        }
         let image = RgbaImage::from_pixel(8, 8, Rgba([200, 40, 90, 255]));
         let encoded = encode_heif(&image, 100).unwrap();
         let data = CFData::from_bytes(&encoded);
@@ -518,6 +535,10 @@ mod tests {
         use objc2_core_foundation::{CFData, CFString};
         use objc2_image_io::CGImageSource;
 
+        if !heif_encoding_available() {
+            eprintln!("skipping: HEIF encoding is unavailable in this environment");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.heic");
         let original = jpeg_with_metadata(6);

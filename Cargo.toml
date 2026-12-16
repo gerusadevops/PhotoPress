@@ -41,3 +41,12 @@ objc2-image-io = "0.3.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 libheif-rs = { version = "3.0.0", default-features = false, features = ["v1_17"] }
+
+# libheif-sys finds libheif through vcpkg on Windows; cargo-vcpkg reads the
+# git/tag and target triplet from the root crate.
+[package.metadata.vcpkg]
+git = "https://github.com/microsoft/vcpkg"
+tag = "2026.10.16"
+
+[package.metadata.vcpkg.target.x86_64-pc-windows-msvc]
+triplet = "x64-windows-static-md"

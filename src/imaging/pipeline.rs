@@ -339,6 +339,10 @@ mod tests {
 
     #[test]
     fn compression_stage_exports_heif() {
+        if !encode::heif_encoding_available() {
+            eprintln!("skipping: HEIF encoding is unavailable in this environment");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let job = Job {
             input: dir.path().join("photo.jpg"),

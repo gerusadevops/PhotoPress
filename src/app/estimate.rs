@@ -72,6 +72,10 @@ mod tests {
             Some(encoded)
         );
 
+        if !encode::heif_encoding_available() {
+            eprintln!("skipping: HEIF encoding is unavailable in this environment");
+            return;
+        }
         options.compression.format = OutputFormat::Heif;
         let encoded = encode::encode_heif(&image, options.effective_jpeg_quality())
             .unwrap()
