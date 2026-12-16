@@ -5,18 +5,18 @@
 <h1 align="center">PhotoPress</h1>
 
 <p align="center">
-  <strong>Compress and watermark batches of JPEG photos on your desktop — fast, private, and without uploading anything to the internet.</strong>
+  <strong>Get whole folders of photos ready to share: shrink oversized files, add your branding, and skip repetitive one-by-one edits.</strong>
 </p>
 
 <p align="center">
-  <strong>100% free and open source</strong> · No accounts, no ads, and no hidden limits.
+  <strong>100% free and open source</strong> · Your photos stay on your device. No accounts, ads, or hidden limits.
 </p>
 
 ## What is PhotoPress?
 
-PhotoPress is a native, lightweight, cross-platform desktop application, **free and open source**, for preparing JPEG photographs before publishing or sharing them. It lets you combine two stages in a single pass —**compression/resizing** and **watermarking**— with real-time preview, parallel batch processing, and full control over the output folder and metadata.
+PhotoPress helps photographers and creators prepare JPEG photos for sharing without juggling separate tools or editing images one at a time. Resize and compress a batch, add a consistent watermark, review your picks, then export processed images, make exact copies, or move originals into an output folder.
 
-All processing happens locally: your photos never leave your device.
+Everything runs on your computer, so your photos stay private and you can keep control of your files and metadata.
 
 ## Motivation
 
@@ -26,15 +26,15 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 
 ### 📦 Compression and resizing
 
-- Choose the output **format** (**JPEG**, **HEIF/HEIC**, or **PNG**) and quality with an estimated size preview per file (PNG is lossless).
-- Limit the **longest side** of images (never upscales small images).
+- Make large photo batches easier to upload and share by choosing an output **format** (**JPEG**, **HEIF/HEIC**, or **PNG**) and quality; see the estimated size before exporting (PNG is lossless).
+- Set a maximum **longest side** to reduce oversized images without enlarging smaller ones.
 - High-quality resizing with a Lanczos filter.
-- Compression is applied before the watermark, so watermark pixel sizes refer to the final image.
+- Compression runs before watermarking, so watermark sizing matches the image people will receive.
 
 ### 🖋️ Watermark
 
 - Watermark images in **PNG, JPG/JPEG, WebP, and BMP** format.
-- **Watermark library**: save your usual logos or signatures and reuse them with one click.
+- **Watermark library**: save your usual logos or signatures and reuse them with one click for consistent branding.
 - Option to convert a **white background to transparent** (ideal for JPG logos).
 - **Position**: corners, centered edges, center, or **tiled**.
 - **Size** relative to the photo width (percentage) or in fixed pixels.
@@ -46,16 +46,15 @@ I'm a photographer and I created PhotoPress because I wanted a tool that worked 
 - Real-time preview of the result as you change settings.
 - Resizable divider between the options panel and the preview, which remembers its last width.
 - Zoom up to 4× with trackpad pinch or Ctrl/Cmd + scroll, anchored under the pointer; pan by dragging or with two-finger trackpad scrolling, and press Space to reset.
-- Navigate between photos in the folder with a thumbnail strip.
-- A **temporal ruler** above the thumbnails marks days, subfolder changes, and photo bursts (a burst ends after a 10-minute gap, a day change, or a subfolder change), with dates in their own lane above the time chips. Up to three upcoming bursts sit side by side at the right edge and three previous bursts at the left edge, ordered from nearest to farthest; when a new burst replaces the oldest, the stack animates the slide-in and push-out. Clicking any marker jumps to its first photo.
-- **Procedure pipeline**: procedures are grouped into **Selection** (Filter favorites), **Image processing** (Compression, Watermark) and **Export Type** (Export processed images, Clone in subdirectory, Move to subdirectory). Compression and Watermark are present by default, and procedures can be added back from **Add process**. Procedures with settings can be collapsed into a compact summary by clicking their header, and their collapsed state is remembered between sessions.
-- **Export Type slot**: exactly one export type occupies the slot and each has its own output settings. **Export processed images** is selected by default; **Clone in subdirectory** copies originals byte for byte and **Move to subdirectory** moves them. Clone/Move preserve metadata, support custom file naming, and are mutually exclusive with image processing.
-- **Favorites**: mark photos with `M` or the thumbnail marker. **Filter favorites** appears automatically in the pipeline when marking a favorite, exports only favorite photos, updates the batch statistics, and dims non-favorite photos in the preview.
-- Estimated final size and total savings before exporting.
+- Find the right shot in a busy folder with the thumbnail strip and **timeline**. Jump by day, subfolder, or photo burst instead of opening files one by one.
+- **Keep only your best shots**: mark favorites with `M` or the thumbnail marker. Preview the selected photos, see the batch totals update, and export just those picks.
+- Choose what happens to your files: **Export processed images** applies your resizing and watermark settings; **Clone in subdirectory** makes exact copies; **Move to subdirectory** relocates originals. Clone and Move preserve file contents and metadata, allow custom names, and stay separate from image processing.
+- Keep your workflow tidy: adjust or collapse settings, and PhotoPress remembers your panel layout and preferences between sessions.
+- Check estimated output size and total savings before exporting.
 
 ### 📁 Configurable output
 
-- Customizable **output subfolder** (always inside the source folder).
+- Put results in a customizable **output subfolder** (always inside the source folder), so finished files are easy to find and originals stay organized.
 - Processes **subfolders recursively** while preserving the directory structure.
 - File names: **same**, `_wm` suffix, or `wm_` prefix.
 - **Metadata** handling: keep EXIF and ICC (applying and cleaning orientation), apply orientation only, or ignore EXIF entirely.
@@ -115,7 +114,7 @@ sudo apt-get install -y \
 
 ### Download a release
 
-Prebuilt binaries for macOS, Windows and Linux are published on the
+Ready-to-run releases for macOS, Windows, and Linux are published on the
 [Releases](https://github.com/gerusadevops/PixelManager/releases) page.
 Download the archive for your platform and extract `PhotoPress` (`PhotoPress.exe`
 on Windows).
@@ -145,8 +144,9 @@ cargo run --release
 
 ### Publishing a release
 
-Continuous integration builds and tests for **macOS, Windows, and Linux** on
-every change. To publish a release, bump the version in `Cargo.toml`, commit,
+Pushes to `main` or `master` and pull requests run the test suite. Version-tagged
+releases are tested, built, and packaged for **macOS, Windows, and Linux**
+automatically. To publish a release, bump the version in `Cargo.toml`, commit,
 then create and push a version tag:
 
 ```bash
@@ -159,16 +159,16 @@ new GitHub Release automatically.
 
 ## Usage
 
-1. **Choose a folder** with JPEG photos or open it from the command line:
+1. **Choose a folder** with JPEG photos, or open it from the command line:
 
    ```bash
    PhotoPress /path/to/my/photos
    ```
 
-2. Enable **Compression** and/or **Watermark** and adjust the options to your liking.
-3. Review the result and estimated size in the **preview**.
-4. Configure the output folder, file name, and metadata handling.
-5. Click **Export Now**. You can follow the progress and cancel at any time; when finished, you'll see a summary with the result and any errors.
+2. Pick the photos you want to share, marking favorites if you only need a selection.
+3. Choose whether to create optimized, watermarked images, copy originals exactly, or move them.
+4. Review the preview and estimated savings, then set the output folder, names, and metadata preferences.
+5. Click **Export Now**. Follow progress, cancel if needed, and review a clear summary of completed and skipped files.
 
 ### Folder context menu integration
 
